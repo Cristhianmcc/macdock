@@ -1,0 +1,51 @@
+# Compila MacDock en cada push y publica una version en GitHub Releases al subir un tag v*
+# Para publicar una version:   git tag v4.0.0   y luego   git push origin v4.0.0
+name: Compilar y publicar MacDock
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compilar (csc de .NET Framework, el mismo que usa build.ps1)
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File build.ps1
+
+      - name: Verificar que la version del tag coincide con la del ejecutable
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: powershell
+        run: |
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          $exe = (Get-Item build\MacDock.exe).VersionInfo.FileVersion
+          if (-not $exe.StartsWith($tag)) { throw "El tag v$tag no coincide con AssemblyFileVersion $exe (Native.cs)" }
+
+      - name: Guardar el instalador como artefacto
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacDock-Instalador
+          path: |
+            descargas/MacDock-Instalador.zip
+            descargas/MacDock-Instalador.zip.sha256
+
+      - name: Publicar version en GitHub Releases
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            descargas/MacDock-Instalador.zip \
+            descargas/MacDock-Instalador.zip.sha256 \
+            --title "MacDock ${GITHUB_REF_NAME}" \
+            --generate-notes
