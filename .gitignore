@@ -5,3 +5,5 @@ dist/
 *.snk
 # Copias locales
 backup-antes-optimizar/
+# El instalador ahora se publica en GitHub Releases (lo genera GitHub Actions)
+descargas/

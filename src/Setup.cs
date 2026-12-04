@@ -419,22 +419,16 @@ namespace MacDock
                     Shell.CreateLnkArgs(Path.Combine(startMenu, "Desinstalar MacDock.lnk"), Exe, "--uninstall");
                     Shell.CreateLnkArgs(Path.Combine(startMenu, "MacDock.lnk"), Exe, "");
                     Shell.CreateLnkArgs(Path.Combine(startMenu, "Finder.lnk"), Exe, "--finder");
-                    if (File.Exists(AjustesPs1))
-                    {
-                        string psExe = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-                        Shell.CreateLnkArgs(Path.Combine(startMenu, "Ajustes de Windows (bateria y mas).lnk"), psExe, "-NoProfile -File \"" + AjustesPs1 + "\"");
-                    }
+                    // Preferencias nativas (reemplazan al menu de PowerShell)
+                    try { string oldLnk = Path.Combine(startMenu, "Ajustes de Windows (bateria y mas).lnk"); if (File.Exists(oldLnk)) File.Delete(oldLnk); } catch { }
+                    Shell.CreateLnkArgs(Path.Combine(startMenu, "Preferencias de MacDock.lnk"), Exe, "--preferencias");
                 }
                 catch { }
 
-                Process.Start(new ProcessStartInfo(Exe) { UseShellExecute = true, WorkingDirectory = Dir });
-                if (File.Exists(AjustesPs1) && MessageBox.Show("Listo, el dock ya esta funcionando.\n\nTip: clic derecho sobre el dock para ver las opciones.\n\n" +
-                    "Quieres abrir ahora los Ajustes de Windows (rendimiento PC, bateria Laptop, aspecto Mac)?\n" +
-                    "Tambien los encuentras despues en el menu Inicio.", Title, MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
-                {
-                    string psExe = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-                    Process.Start(new ProcessStartInfo(psExe, "-NoProfile -ExecutionPolicy Bypass -File \"" + AjustesPs1 + "\"") { UseShellExecute = true });
-                }
+                bool openPrefs = MessageBox.Show("Listo, MacDock esta instalado.\n\nTip: clic derecho sobre el dock para ver las opciones.\n\n" +
+                    "¿Quieres abrir ahora las Preferencias (dock, gaming, stream y ajustes de Windows)?\n" +
+                    "Tambien las encuentras despues en el menu Inicio y en el logo de la barra superior.", Title, MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes;
+                Process.Start(new ProcessStartInfo(Exe, openPrefs ? "--preferencias" : "") { UseShellExecute = true, WorkingDirectory = Dir });
             }
             catch (Exception ex)
             {
@@ -483,6 +477,7 @@ namespace MacDock
                     File.Delete(Path.Combine(startMenu, "MacDock.lnk"));
                     File.Delete(Path.Combine(startMenu, "Finder.lnk"));
                     File.Delete(Path.Combine(startMenu, "Ajustes de Windows (bateria y mas).lnk"));
+                    File.Delete(Path.Combine(startMenu, "Preferencias de MacDock.lnk"));
                 }
                 catch { }
 

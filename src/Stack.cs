@@ -83,6 +83,7 @@ namespace MacDock
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+            CaptureGuard.Apply(Handle); // ocultar en OBS/TikTok Live si esta activado
             int round = 2; DwmSetWindowAttribute(Handle, 33, ref round, 4);
             int dark = light ? 0 : 1; DwmSetWindowAttribute(Handle, 20, ref dark, 4);
         }

@@ -837,6 +837,7 @@ namespace MacDock
     {
         [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
         DateTime enteredAt = DateTime.MaxValue; int corner = 0; bool fired = false;
+        public static Action OnWindows; // Mission Control propio de MacDock (si no, Win+Tab)
 
         // con la barra superior activa, el logo esta arriba-izquierda: la esquina de ventanas pasa a arriba-derecha
         public void Tick(Screen scr, bool menuBarOn)
@@ -851,7 +852,7 @@ namespace MacDock
             if (now != corner) { corner = now; fired = false; enteredAt = DateTime.Now; return; }
             if (fired || (DateTime.Now - enteredAt).TotalMilliseconds < 350) return;
             fired = true;
-            if (corner == 1) N.PressKeys(0x5B, 0x09);      // Win+Tab: vista de todas las ventanas
+            if (corner == 1) { if (OnWindows != null) OnWindows(); else N.PressKeys(0x5B, 0x09); } // Mission Control
             else N.PressKeys(0x5B, 0x44);                  // Win+D: escritorio
         }
     }

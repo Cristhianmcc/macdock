@@ -10,7 +10,7 @@ Dock con efecto lupa · Barra superior · Finder · Spotlight · Quick Look · B
 
 **Poca RAM** (unas decenas de MB) · ~0 % de CPU en reposo · Sin administrador · 100 % reversible
 
-[**⬇️ Descargar el instalador**](descargas/MacDock-Instalador.zip) · [¿Qué hace?](#qué-incluye) · [Instalar](#instalación) · [Desinstalar](#desinstalar) · [Preguntas](#preguntas-frecuentes)
+[**⬇️ Descargar el instalador**](https://github.com/iFrancoPantoja/macdock/releases/latest) · [¿Qué hace?](#qué-incluye) · [Instalar](#instalación) · [Desinstalar](#desinstalar) · [Preguntas](#preguntas-frecuentes)
 
 <img src="docs/img/dock.png" alt="Dock de MacDock">
 
@@ -22,7 +22,7 @@ Dock con efecto lupa · Barra superior · Finder · Spotlight · Quick Look · B
 
 MacDock es **un solo programa pequeño (~600 KB)** hecho en C# con el compilador que **ya trae Windows** (.NET Framework). No usa Electron, ni Rainmeter, ni programas de terceros, y no inyecta código en otras apps.
 
-Incluye además un **menú de ajustes** (un script de PowerShell) que cambia la configuración de Windows para que se vea como un Mac y para que **la batería dure más**. Todo lo que cambia se guarda en un respaldo y se puede deshacer con una tecla.
+Incluye además una ventana de **Preferencias** que también cambia la configuración de Windows para que se vea como un Mac, rinda más en juegos o **la batería dure más**. Todo lo que cambia se guarda en un respaldo y se puede deshacer con un botón.
 
 > ⚠️ **Proyecto independiente.** No está afiliado ni respaldado por Apple. No usa imágenes, fuentes ni iconos de Apple: todo (iconos, cursor, fondos) está dibujado por código o es software libre.
 
@@ -95,6 +95,15 @@ Incluye además un **menú de ajustes** (un script de PowerShell) que cambia la 
 | Apps en segundo plano, Game Bar | Dejan de correr y de grabar escondidas. |
 | Apagar Docker/WSL | Un clic en el dock libera la RAM y la batería que usa su máquina virtual. |
 
+### 🆕 Novedades de la 4.0
+- **Preferencias de MacDock**: una ventana nativa con todas las opciones del dock y los ajustes de Windows (reemplaza al menú de PowerShell). Logo de la barra superior → *Preferencias de MacDock…*, o menú Inicio.
+- **Ocultar en el stream**: el dock, la barra y los botones no aparecen en OBS, TikTok Live Studio ni grabaciones, pero tú los sigues viendo.
+- **Animaciones a la frecuencia de tu monitor** (144 / 165 / 240 Hz), con la misma velocidad sin importar los Hz.
+- **CPU y GPU en la barra superior** (uso y temperatura de GPU NVIDIA). Se pausa con juegos en pantalla completa.
+- **Mission Control** (Ctrl + Alt + ↑ o esquina activa) y **Launchpad** (Ctrl + Alt + L).
+- **Organizar ventanas** con Ctrl + Alt + flechas, y **Alt + Tab estilo Mac** opcional.
+- **Actualizaciones** desde GitHub Releases, con verificación SHA-256 y siempre con tu confirmación.
+
 ---
 
 ## Consumo
@@ -111,13 +120,10 @@ Para comparar: un dock basado en Electron suele usar entre 100 y 300 MB.
 
 ## Instalación
 
-1. [**Descarga el zip**](descargas/MacDock-Instalador.zip) y descomprímelo.
+1. [**Descarga el zip**](https://github.com/iFrancoPantoja/macdock/releases/latest) (`MacDock-Instalador.zip`) y descomprímelo.
 2. Doble clic en **`Instalar MacDock.exe`** y acepta.
    - Si aparece **"Windows protegió su PC"**, haz clic en **Más información → Ejecutar de todas formas**. Sale porque el programa no tiene una firma digital comercial (cuesta dinero). El código está completo aquí para que lo revises.
-3. Al terminar te pregunta si quieres abrir los **Ajustes de Windows**:
-   - Escribe **`A`** para la batería y la velocidad recomendadas.
-   - Escribe **`M`** para todo el aspecto Mac.
-   - O elige por número solo lo que quieras.
+3. Al terminar te pregunta si quieres abrir las **Preferencias**. En *Perfiles y restaurar* tienes un clic para el perfil PC de escritorio, el de laptop o todo el aspecto Mac; o aplica solo lo que quieras.
 4. Listo. El dock arranca solo cada vez que enciendes la PC.
 
 **Requisitos:** Windows 10 u 11 de 64 bits. Nada más: .NET Framework 4 ya viene con Windows.
@@ -131,7 +137,7 @@ Cualquiera de estas opciones deja **Windows exactamente como estaba** (barra de 
 - Menú Inicio → **Desinstalar MacDock**.
 - Configuración → Aplicaciones → Aplicaciones instaladas → **MacDock** → Desinstalar.
 
-¿Solo quieres deshacer los ajustes? Abre "Ajustes de Windows (bateria y mas)" y escribe **`R`**.
+¿Solo quieres deshacer los ajustes de Windows? Preferencias de MacDock → **Perfiles y restaurar** → **Revertir todo**.
 
 ---
 
@@ -143,7 +149,13 @@ Cualquiera de estas opciones deja **Windows exactamente como estaba** (barra de 
 | **Espacio** | Quick Look del archivo seleccionado |
 | **Win + V** | Historial del portapapeles (se activa en los ajustes) |
 | **Shift + clic derecho** | Menú completo de Windows |
-| Esquina superior | Ver todas las ventanas |
+| **Ctrl + Alt + ← / →** | Ventana a la mitad izquierda / derecha |
+| **Ctrl + Alt + Enter** | Maximizar ventana |
+| **Ctrl + Alt + ↓** | Centrar ventana |
+| **Ctrl + Alt + ↑** | Mission Control |
+| **Ctrl + Alt + L** | Launchpad |
+| **Alt + Tab** | Cambiar de app estilo Mac (opcional, se activa en Preferencias) |
+| Esquina superior | Mission Control |
 | Esquina inferior izquierda | Escritorio |
 | Finder: **Ctrl+1 / Ctrl+2** | Vista de iconos / lista |
 | Finder: **Ctrl+Shift+.** | Mostrar archivos ocultos (que empiezan con punto) |
@@ -177,7 +189,16 @@ No necesitas Visual Studio:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-El resultado queda en `dist\` y en `descargas\MacDock-Instalador.zip`.
+El resultado queda en `dist\` y en `descargas\MacDock-Instalador.zip` (con su `.sha256`).
+
+**Publicar una versión:** cambia la versión en `src/Native.cs` (`AssemblyVersion` y `AssemblyFileVersion`), haz commit y sube un tag con el mismo número:
+
+```powershell
+git tag v4.0.0
+git push origin v4.0.0
+```
+
+GitHub Actions compila, verifica que el número coincida y publica el instalador en *Releases*. Los MacDock instalados lo detectan solos.
 
 | Archivo | Qué es |
 |---|---|
@@ -191,7 +212,10 @@ El resultado queda en `dist\` y en `descargas\MacDock-Instalador.zip`.
 | `src/ShellMenu.cs` | El menú del escritorio con las opciones reales de Windows |
 | `src/Saver.cs` | App Nap y esquinas activas |
 | `src/Setup.cs` | El instalador y desinstalador |
-| `src/ajustes.ps1` | El menú de ajustes de Windows (batería, aspecto, privacidad) |
+| `src/Prefs.cs` | La ventana de Preferencias |
+| `src/Features.cs` | Ocultar en el stream, animaciones sincronizadas, CPU/GPU, Mission Control, Launchpad, organizar ventanas y Alt + Tab |
+| `src/Updater.cs` | Las actualizaciones desde GitHub Releases |
+| `src/ajustes.ps1` | La lógica de los ajustes de Windows (la usa Preferencias en segundo plano) |
 | `src/cursor-mac.ps1` | El generador del cursor |
 
 ---

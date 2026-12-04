@@ -1,7 +1,12 @@
 ﻿# Ajustes de Windows - bateria, apariencia y privacidad
 # Todo sin administrador y reversible (opcion R). El respaldo se guarda en %LOCALAPPDATA%\MacDock\ajustes-respaldo.json
 
-param([switch]$NoMenu, [switch]$Revertir)
+param([switch]$NoMenu, [switch]$Revertir, [switch]$Estado, [string]$Aplicar = "", [int]$Opcion = 0, [switch]$SinReiniciarDock)
+# Uso desde la ventana de Preferencias de MacDock (sin menu):
+#   -Estado               imprime "@@ESTADO 1=1;2=0;..." (1 activo, 0 no, -1 sin estado)
+#   -Aplicar "6,7" / P / L / M   aplica sin preguntar nada
+#   -Opcion 5             abre solo esa opcion (las que necesitan elegir de una lista)
+#   -SinReiniciarDock     no reinicia MacDock: avisa con "@@DOCK=1" para que recargue su configuracion
 $ErrorActionPreference = "Stop"
 $Dir = Join-Path $env:LOCALAPPDATA "MacDock"
 New-Item -ItemType Directory -Force $Dir | Out-Null
@@ -89,6 +94,7 @@ function Set-DockOpt($key, $value, [bool]$restart = $true) {
     if ($restart) { Restart-Dock }
 }
 function Restart-Dock {
+    if ($SinReiniciarDock) { $script:DockChanged = $true; return }
     if (-not (Test-Path $DockExe)) { return }
     Start-Process $DockExe -ArgumentList "--exit"
     for ($i = 0; $i -lt 30; $i++) { if (-not (Get-Process MacDock -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 100 }
@@ -916,8 +922,45 @@ function Revert-All {
     Write-Host "  Listo: todo lo de este menu volvio a como estaba." -ForegroundColor Green
 }
 
+# ---------------- modo sin menu (ventana de Preferencias de MacDock) ----------------
+$script:DockChanged = $false
+function Write-Result {
+    Write-Output ("@@EXPLORER=" + [int][bool]$script:NeedExplorerRestart)
+    Write-Output ("@@DOCK=" + [int][bool]$script:DockChanged)
+}
+if ($Estado) {
+    $out = @()
+    foreach ($n in 1..37) {
+        $st = $null
+        try { $st = Status $n } catch { }
+        $v = if ($st -eq $true) { 1 } elseif ($st -eq $false) { 0 } else { -1 }
+        $out += "$n=$v"
+    }
+    Write-Output ("@@ESTADO " + ($out -join ';'))
+    return
+}
+if ($Aplicar) {
+    $script:Silent = $true
+    $op = $Aplicar.Trim().ToUpper()
+    $nums = if ($op -eq "P") { 6, 7, 8, 10, 12, 13, 14, 15, 16, 35, 36, 37 }
+            elseif ($op -eq "L") { 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 30, 31 }
+            elseif ($op -eq "M") { (17..26 + 28 + 29 + 32 + 33) }
+            else { $op -split '[, ]+' | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ } }
+    foreach ($n in $nums) {
+        if ($n -eq 4 -or $n -eq 5) { continue } # necesitan elegir de una lista: se abren con -Opcion
+        try { Apply $n } catch { Write-Output ("@@ERROR " + $n + ": " + $_.Exception.Message) }
+    }
+    Write-Result
+    return
+}
+if ($Opcion -gt 0) {
+    try { Apply $Opcion } catch { Write-Host "  Error: $($_.Exception.Message)" -ForegroundColor Red }
+    Read-Host "  Enter para cerrar" | Out-Null
+    return
+}
+
 # ---------------- menu ----------------
-if ($Revertir) { Revert-All; return }
+if ($Revertir) { Revert-All; Write-Result; return }
 if ($NoMenu) { return }
 while ($true) {
     Clear-Host

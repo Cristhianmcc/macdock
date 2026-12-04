@@ -15,8 +15,8 @@ using System.Text;
 [assembly: AssemblyCopyright("Copyright © 2026 MacDock Contributors - MIT License")]
 [assembly: ComVisible(false)]
 [assembly: Guid("9A8F4E2D-6C15-4D83-B940-3E7A12C5D809")]
-[assembly: AssemblyVersion("3.9.0.0")]
-[assembly: AssemblyFileVersion("3.9.0.0")]
+[assembly: AssemblyVersion("4.0.0.0")]
+[assembly: AssemblyFileVersion("4.0.0.0")]
 
 namespace MacDock
 {

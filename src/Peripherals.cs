@@ -648,6 +648,8 @@ namespace MacDock
     // No roba el foco (WS_EX_NOACTIVATE), animacion suave a 60 FPS y cierre automatico a los 5.5 segundos.
     class PeripheralChargePopup : Form
     {
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); CaptureGuard.Apply(Handle); }
+
         static PeripheralChargePopup current;
 
         public static void ShowPopup(PeripheralBattery pb, float scale, bool light, Screen scr = null)

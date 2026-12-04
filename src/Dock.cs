@@ -120,6 +120,12 @@ namespace MacDock
                 return;
             }
             if (args.Length > 0 && args[0] == "--restore-taskbar") { RestoreTaskbarStandalone(); return; }
+            bool openPrefs = args.Length > 0 && args[0] == "--preferencias";
+            if (openPrefs)
+            {
+                IntPtr h = N.FindWindow(null, "MacDockWindow");
+                if (h != IntPtr.Zero) { N.PostMessage(h, N.RegisterWindowMessage("MacDockOpenPreferences"), IntPtr.Zero, IntPtr.Zero); return; }
+            }
             if (args.Length > 0 && args[0] == "--exit")
             {
                 IntPtr h = N.FindWindow(null, "MacDockWindow");
@@ -145,6 +151,7 @@ namespace MacDock
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
                 Application.EnableVisualStyles();
                 var form = new DockForm();
+                if (openPrefs) form.Shown += (o, e) => form.BeginInvoke(new Action(() => form.OpenPreferences()));
                 Application.ThreadException += (s, e) => { Log(e.Exception); form.SafeRestore(); Application.Exit(); };
                 AppDomain.CurrentDomain.UnhandledException += (s, e) => { Log(e.ExceptionObject); if (e.IsTerminating) form.SafeRestore(); };
                 Application.Run(form);
@@ -181,6 +188,12 @@ namespace MacDock
         public TimeSpan DarkFrom = new TimeSpan(18, 30, 0);
         public bool HideTaskbar = true;
         public bool Magnify = true;
+        // 4.0
+        public bool HideFromCapture = false;   // ocultar MacDock en OBS / TikTok Live / capturas
+        public bool SystemStats = false;       // CPU y GPU en la barra superior
+        public bool WindowShortcuts = true;    // Ctrl+Alt+flechas, Mission Control, Launchpad
+        public bool MacAltTab = false;         // Alt+Tab estilo Mac (gancho de teclado: opcional)
+        public bool AutoUpdate = true;         // buscar actualizaciones una vez al dia
         string path;
 
         public Config(string p)
@@ -216,6 +229,11 @@ namespace MacDock
                 else if (k == "gamingmode") GamingMode = v == "1";
                 else if (k == "peripheralbattery") PeripheralBattery = v == "1";
                 else if (k == "autohideinmeetings") AutoHideInMeetings = v == "1";
+                else if (k == "hidefromcapture") HideFromCapture = v == "1";
+                else if (k == "systemstats") SystemStats = v == "1";
+                else if (k == "windowshortcuts") WindowShortcuts = v == "1";
+                else if (k == "macalttab") MacAltTab = v == "1";
+                else if (k == "autoupdate") AutoUpdate = v == "1";
                 else if (k == "lightfrom") { TimeSpan t; if (TimeSpan.TryParse(v, out t)) LightFrom = t; }
                 else if (k == "darkfrom") { TimeSpan t; if (TimeSpan.TryParse(v, out t)) DarkFrom = t; }
             }
@@ -256,7 +274,12 @@ namespace MacDock
                     "PeripheralBattery=" + (PeripheralBattery ? 1 : 0) + "\r\n" +
                     "AutoHideInMeetings=" + (AutoHideInMeetings ? 1 : 0) + "\r\n" +
                     "ReserveSpace=" + (ReserveSpace ? 1 : 0) + "\r\n" +
-                    "HideTaskbar=" + (HideTaskbar ? 1 : 0) + "\r\n");
+                    "HideTaskbar=" + (HideTaskbar ? 1 : 0) + "\r\n" +
+                    "HideFromCapture=" + (HideFromCapture ? 1 : 0) + "\r\n" +
+                    "SystemStats=" + (SystemStats ? 1 : 0) + "\r\n" +
+                    "WindowShortcuts=" + (WindowShortcuts ? 1 : 0) + "\r\n" +
+                    "MacAltTab=" + (MacAltTab ? 1 : 0) + "\r\n" +
+                    "AutoUpdate=" + (AutoUpdate ? 1 : 0) + "\r\n");
             }
             catch { }
         }
@@ -276,8 +299,9 @@ namespace MacDock
         public override Color SeparatorLight { get { return bg; } }
     }
 
-    class DockForm : Form
+    class DockForm : Form, IPrefsHost
     {
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); CaptureGuard.Apply(Handle); }
         Config cfg;
         string appsDir, orderFile;
         float s = 1f;
@@ -288,7 +312,8 @@ namespace MacDock
         List<DockItem> all = new List<DockItem>();
         Dictionary<string, Bitmap> iconCache = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
 
-        System.Windows.Forms.Timer fast = new System.Windows.Forms.Timer();
+        VSyncTicker fast; // animaciones al ritmo del monitor (antes: Timer de 15 ms = ~64 fps maximo)
+        DateTime lastFrameAt = DateTime.MinValue; double stillMs;
         System.Windows.Forms.Timer slow = new System.Windows.Forms.Timer();
         FileSystemWatcher watcher;
 
@@ -491,6 +516,240 @@ namespace MacDock
             SetDesktopMenu(cfg.DesktopMenu);
             WatchDownloads();
             WatchTaskbarPins();
+            HotCorners.OnWindows = () => MissionControl.Toggle(s, light);
+            ApplyNewFeatures();
+            ScheduleUpdateCheck();
+        }
+
+        // ---------- 4.0: funciones nuevas ----------
+        MacAltTab altTab;
+        System.Windows.Forms.Timer updateTimer;
+        bool shortcutsOn;
+        int msgPrefs = N.RegisterWindowMessage("MacDockOpenPreferences");
+
+        void ApplyNewFeatures()
+        {
+            CaptureGuard.Enabled = cfg.HideFromCapture;
+            CaptureGuard.ApplyAll();
+            SetWindowShortcuts(cfg.WindowShortcuts);
+            SetAltTab(cfg.MacAltTab && !gamingPaused);
+            if (bar != null) bar.SetShowSystemStats(cfg.SystemStats);
+        }
+
+        // Ctrl+Alt: flechas izquierda/derecha = mitad de pantalla, Enter = maximizar, abajo = centrar,
+        // arriba = Mission Control, L = Launchpad
+        static readonly int[] ShortcutKeys = { 0x25, 0x27, 0x0D, 0x28, 0x26, 0x4C };
+        void SetWindowShortcuts(bool on)
+        {
+            if (on == shortcutsOn) return;
+            shortcutsOn = on;
+            for (int i = 0; i < ShortcutKeys.Length; i++)
+            {
+                if (on) RegisterHotKey(Handle, 20 + i, 0x0001 | 0x0002 | 0x4000, ShortcutKeys[i]);
+                else UnregisterHotKey(Handle, 20 + i);
+            }
+        }
+
+        void OnShortcut(int id)
+        {
+            switch (id)
+            {
+                case 20: WindowTiler.Tile(0); break;
+                case 21: WindowTiler.Tile(1); break;
+                case 22: WindowTiler.Tile(2); break;
+                case 23: WindowTiler.Tile(3); break;
+                case 24: MissionControl.Toggle(s, light); break;
+                case 25: Launchpad.Toggle(s, light); break;
+            }
+        }
+
+        void SetAltTab(bool on)
+        {
+            if (on)
+            {
+                if (altTab == null) altTab = new MacAltTab(this, s, light);
+                altTab.SetTheme(light);
+                altTab.Start();
+            }
+            else if (altTab != null) altTab.Stop();
+        }
+
+        void ScheduleUpdateCheck()
+        {
+            // Primera revision 90 s despues de arrancar (no compite con el inicio de Windows), luego cada 6 h si toca
+            updateTimer = new System.Windows.Forms.Timer { Interval = 90000 };
+            updateTimer.Tick += (o, e) =>
+            {
+                updateTimer.Interval = 6 * 3600 * 1000;
+                if (cfg.AutoUpdate && !gamingPaused && !fullApp && Updater.DueForAutoCheck()) CheckForUpdates(false);
+            };
+            updateTimer.Start();
+        }
+
+        public void CheckForUpdates(bool manual)
+        {
+            Updater.CheckAsync((newer, err) =>
+            {
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        PrefsForm.RefreshUpdatesPage();
+                        if (newer)
+                            Toast.Show(s, light, "Actualizacion de MacDock", "Hay una nueva version (" + Updater.Available.ToString(3) + "). Tienes la " + Updater.Current.ToString(3) + ".", "Actualizar", InstallUpdate);
+                        else if (manual)
+                            MessageBox.Show(err ?? ("Ya tienes la version mas reciente (" + Updater.Current.ToString(3) + ")."), "MacDock", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }));
+                }
+                catch { }
+            });
+        }
+
+        public void InstallUpdate()
+        {
+            if (Updater.Available == null) return;
+            if (MessageBox.Show("Se descargara MacDock " + Updater.Available.ToString(3) + " desde GitHub, se verificara su firma SHA-256 y se abrira el instalador.\n\nEl dock se cerrara mientras se actualiza. ¿Continuar?",
+                "MacDock", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            Updater.DownloadAndInstallAsync(err =>
+            {
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (err != null) MessageBox.Show("No se pudo actualizar: " + err, "MacDock", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        else Close(); // el instalador espera a que el dock se cierre para reemplazarlo
+                    }));
+                }
+                catch { }
+            });
+        }
+
+        // ---------- IPrefsHost (ventana de Preferencias) ----------
+        public bool LightTheme { get { return light; } }
+        float IPrefsHost.Scale { get { return s; } }
+        public int IconSize
+        {
+            get { return cfg.IconSize; }
+            set
+            {
+                int v = Math.Max(24, Math.Min(96, value));
+                if (v == cfg.IconSize) return;
+                cfg.IconSize = v; cfg.Save();
+                BuildItems(); RefreshRunning(); Relayout();
+                if (appBarOn) SetAppBarPos();
+            }
+        }
+        public float Magnification
+        {
+            get { return cfg.Magnification; }
+            set
+            {
+                float v = Math.Max(1f, Math.Min(2.5f, value));
+                if (Math.Abs(v - cfg.Magnification) < 0.001f) return;
+                cfg.Magnification = v; cfg.Save(); Relayout();
+            }
+        }
+        public int DeviceMode
+        {
+            get { return cfg.DeviceMode; }
+            set { cfg.DeviceMode = Math.Max(0, Math.Min(2, value)); cfg.Save(); ApplyRefresh(); UpdateNap(); if (bar != null) bar.Redraw(true); Render(); }
+        }
+
+        public void OpenPreferences(string page = null) { PrefsForm.Open(this, page); }
+
+        // Tras aplicar ajustes de Windows que tocan config.ini (sin reiniciar el dock)
+        public void ReloadConfigFromDisk()
+        {
+            cfg = new Config(Path.Combine(Program.DataDir, "config.ini"));
+            SetMenuBar(cfg.MenuBar);
+            if (bar != null) bar.SetShowPeripheralBattery(cfg.PeripheralBattery);
+            SetMacButtons(cfg.MacButtons);
+            SetDesktopMenu(cfg.DesktopMenu);
+            UnregisterHotKey(Handle, 7);
+            if (cfg.SpotlightKey) RegisterHotKey(Handle, 7, 0x0001 | 0x4000, 0x20);
+            if (cfg.ReserveSpace) RegisterAppBar(); else UnregisterAppBar();
+            lookAt = DateTime.MinValue;
+            lastPower = (PowerLineStatus)(-1);
+            ApplyRefresh(); UpdateNap(); CheckFullscreen();
+            ApplyNewFeatures();
+            Relayout();
+        }
+
+        // Todas las opciones del dock (las usan el menu de clic derecho y la ventana de Preferencias)
+        public List<DockOption> BuildOptions()
+        {
+            var L = new List<DockOption>();
+            Action<string, string, Func<bool>, Action, string> add = (sec, text, get, toggle, hint) =>
+                L.Add(new DockOption { Section = sec, Text = text, Get = get, Toggle = toggle, Hint = hint });
+
+            add("Dock", "Efecto lupa", () => cfg.Magnify, () => { cfg.Magnify = !cfg.Magnify; cfg.Save(); Relayout(); }, null);
+            add("Dock", "Vista previa de ventanas al pasar el mouse", () => cfg.WindowPreviews, () => { cfg.WindowPreviews = !cfg.WindowPreviews; cfg.Save(); if (!cfg.WindowPreviews) ClosePreview(); }, null);
+            add("Dock", "Ocultar cuando una ventana lo tape", () => cfg.AutoHide && !cfg.ReserveSpace, () =>
+            {
+                cfg.AutoHide = !(cfg.AutoHide && !cfg.ReserveSpace);
+                if (cfg.AutoHide && cfg.ReserveSpace) { cfg.ReserveSpace = false; UnregisterAppBar(); }
+                cfg.Save();
+            }, null);
+            add("Dock", "Reservar espacio (las ventanas no lo tapan)", () => cfg.ReserveSpace, () =>
+            {
+                cfg.ReserveSpace = !cfg.ReserveSpace; cfg.Save();
+                if (cfg.ReserveSpace) RegisterAppBar(); else UnregisterAppBar();
+            }, null);
+            add("Dock", "Ocultar automaticamente en videollamadas (Meet, Zoom, Teams)", () => cfg.AutoHideInMeetings, () => { cfg.AutoHideInMeetings = !cfg.AutoHideInMeetings; cfg.Save(); }, null);
+            add("Dock", "Ocultar Dock temporalmente · Modo Reunion (Alt + Shift + D)", () => dockManualHidden, ToggleManualDockHidden, null);
+            add("Dock", "Soporte multi-monitor (dock y barra superior)", () => cfg.MultiMonitor, () =>
+            {
+                cfg.MultiMonitor = !cfg.MultiMonitor; cfg.Save();
+                if (!cfg.MultiMonitor) curScreen = Screen.PrimaryScreen;
+                Relayout();
+                if (appBarOn) SetAppBarPos();
+                if (bar != null) bar.SetMultiMonitor(cfg.MultiMonitor);
+            }, null);
+            add("Dock", "Escritorio limpio (ocultar iconos)", () => !DesktopIcons.Visible, () => { DesktopIcons.Toggle(); deskIconsCached = DesktopIcons.Visible; }, null);
+
+            add("Barra y ventanas", "Barra superior estilo Mac", () => cfg.MenuBar, () => { cfg.MenuBar = !cfg.MenuBar; cfg.Save(); SetMenuBar(cfg.MenuBar); }, null);
+            add("Barra y ventanas", "CPU y GPU en la barra superior", () => cfg.SystemStats, () => { cfg.SystemStats = !cfg.SystemStats; cfg.Save(); if (bar != null) bar.SetShowSystemStats(cfg.SystemStats); },
+                "Uso de CPU y GPU y temperatura de la GPU NVIDIA. Se pausa solo con juegos en pantalla completa. (La temperatura del CPU Ryzen no se puede leer sin un driver de kernel, por eso no se muestra.)");
+            add("Barra y ventanas", "Bateria de perifericos inalambricos en la barra superior", () => cfg.PeripheralBattery, () =>
+            {
+                cfg.PeripheralBattery = !cfg.PeripheralBattery; cfg.Save();
+                if (bar != null) bar.SetShowPeripheralBattery(cfg.PeripheralBattery);
+            }, null);
+            add("Barra y ventanas", "Botones de Mac en todas las ventanas", () => cfg.MacButtons, () => { cfg.MacButtons = !cfg.MacButtons; cfg.Save(); SetMacButtons(cfg.MacButtons); }, null);
+            add("Barra y ventanas", "Menu de Mac al hacer clic derecho en el escritorio", () => cfg.DesktopMenu, () => { cfg.DesktopMenu = !cfg.DesktopMenu; cfg.Save(); SetDesktopMenu(cfg.DesktopMenu); }, null);
+            add("Barra y ventanas", "Abrir Finder en vez del Explorador", () => cfg.UseFinder, () => { cfg.UseFinder = !cfg.UseFinder; cfg.Save(); }, null);
+            add("Barra y ventanas", "Esquinas activas (arriba: Mission Control, abajo-izq: escritorio)", () => cfg.HotCorners, () => { cfg.HotCorners = !cfg.HotCorners; cfg.Save(); }, null);
+            add("Barra y ventanas", "Modo claro de dia, oscuro de noche", () => cfg.AutoTheme, () => { cfg.AutoTheme = !cfg.AutoTheme; cfg.Save(); lookAt = DateTime.MinValue; }, null);
+            add("Barra y ventanas", "Fondo dinamico segun la hora", () => cfg.DynWall, () => { cfg.DynWall = !cfg.DynWall; cfg.Save(); lookAt = DateTime.MinValue; }, null);
+
+            add("Teclado y atajos", "Menu Inicio y busqueda estilo macOS (tecla Windows)", () => cfg.MacStartMenu, () => { cfg.MacStartMenu = !cfg.MacStartMenu; cfg.Save(); }, null);
+            add("Teclado y atajos", "Spotlight con Alt + Espacio", () => cfg.SpotlightKey, () =>
+            {
+                cfg.SpotlightKey = !cfg.SpotlightKey; cfg.Save();
+                if (cfg.SpotlightKey) RegisterHotKey(Handle, 7, 0x0001 | 0x4000, 0x20); else UnregisterHotKey(Handle, 7);
+            }, null);
+            add("Teclado y atajos", "Vista rapida con Espacio en el Explorador", () => cfg.QuickLookExplorer, () =>
+            {
+                cfg.QuickLookExplorer = !cfg.QuickLookExplorer; cfg.Save();
+                SetKeyHook(cfg.QuickLookExplorer);
+            }, null);
+            add("Teclado y atajos", "Atajos de ventanas, Mission Control y Launchpad", () => cfg.WindowShortcuts, () => { cfg.WindowShortcuts = !cfg.WindowShortcuts; cfg.Save(); SetWindowShortcuts(cfg.WindowShortcuts); },
+                "Ctrl+Alt+← / → mitad de pantalla · Ctrl+Alt+Enter maximizar · Ctrl+Alt+↓ centrar · Ctrl+Alt+↑ Mission Control · Ctrl+Alt+L Launchpad");
+            add("Teclado y atajos", "Alt + Tab estilo Mac (una entrada por app)", () => cfg.MacAltTab, () => { cfg.MacAltTab = !cfg.MacAltTab; cfg.Save(); SetAltTab(cfg.MacAltTab && !gamingPaused); },
+                "Opcional. Usa un gancho de teclado en su propio hilo; se quita por completo mientras juegas en pantalla completa. Si algun anti-cheat lo reporta, dejalo apagado.");
+
+            add("Gaming y stream", "Modo Gaming / Render 0 % CPU (pantalla completa y sin bordes)", () => cfg.GamingMode, () => { cfg.GamingMode = !cfg.GamingMode; cfg.Save(); CheckFullscreen(); }, null);
+            add("Gaming y stream", "Ocultar MacDock en OBS, TikTok Live y capturas", () => cfg.HideFromCapture, () => { cfg.HideFromCapture = !cfg.HideFromCapture; cfg.Save(); CaptureGuard.Enabled = cfg.HideFromCapture; CaptureGuard.ApplyAll(); },
+                "Tu lo ves normal, pero el dock, la barra, los botones y los menus no salen en el stream ni en grabaciones. Ojo: tampoco salen en capturas de pantalla (Recortes / Win+Shift+S).");
+
+            if (!DeviceProfile.IsDesktop)
+            {
+                add("Laptop", "Pantalla a 60 Hz con bateria", () => cfg.AutoRefresh, () => { cfg.AutoRefresh = !cfg.AutoRefresh; cfg.Save(); lastPower = (PowerLineStatus)(-1); ApplyRefresh(); }, null);
+                add("Laptop", "App Nap: apps sin usar en modo eficiencia (con bateria)", () => cfg.AppNap, () => { cfg.AppNap = !cfg.AppNap; cfg.Save(); UpdateNap(); }, null);
+            }
+
+            add("Actualizaciones", "Buscar actualizaciones automaticamente (una vez al dia)", () => cfg.AutoUpdate, () => { cfg.AutoUpdate = !cfg.AutoUpdate; cfg.Save(); }, null);
+            return L;
         }
 
         static bool IsOtherKeyPressed()
@@ -1355,6 +1614,7 @@ namespace MacDock
             {
                 bar = new MenuBar(s, light, Screen.PrimaryScreen, false, cfg.MultiMonitor);
                 bar.ShowPeripheralBattery = cfg.PeripheralBattery;
+                bar.OpenPreferences = () => OpenPreferences();
                 bar.ToggleTheme = ToggleTheme;
                 bar.ShowTray = ShowTray;
                 bar.ToggleDockHidden = ToggleManualDockHidden;
@@ -1366,6 +1626,7 @@ namespace MacDock
                     if (bar != null) bar.SetShowPeripheralBattery(cfg.PeripheralBattery);
                 };
                 bar.Show();
+                bar.SetShowSystemStats(cfg.SystemStats);
             }
             else if (!on && bar != null)
             {
@@ -1481,7 +1742,8 @@ namespace MacDock
             cfg = new Config(Path.Combine(Program.DataDir, "config.ini"));
             appBarMsg = N.RegisterWindowMessage("MacDockAppBarMsg");
             taskbarCreatedMsg = N.RegisterWindowMessage("TaskbarCreated");
-            fast.Interval = 15; fast.Tick += FastTick;
+            fast = new VSyncTicker(this);
+            fast.Tick += FastTick;
             slow.Interval = 1000; slow.Tick += SlowTick;
             edge.Interval = 120; edge.Tick += EdgeTick;
         }
@@ -1853,7 +2115,10 @@ namespace MacDock
             catch (Exception ex) { Program.Log(ex); }
         }
 
-        void StartAnim() { if (!fast.Enabled) fast.Start(); idleSince = DateTime.MaxValue; }
+        void StartAnim() { if (!fast.Enabled) { lastFrameAt = DateTime.MinValue; fast.Start(); } idleSince = DateTime.MaxValue; }
+
+        // Suavizado independiente de los Hz: misma velocidad de animacion a 60, 144 o 240 Hz
+        static float Ease(float perFrameAt60, double dtMs) { return (float)(1 - Math.Pow(1 - perFrameAt60, dtMs / 16.667)); }
 
         bool AnyBouncing()
         {
@@ -1868,10 +2133,14 @@ namespace MacDock
         void FastTick(object sender, EventArgs e)
         {
             if (hiddenFull) { ClosePreview(); fast.Stop(); return; }
+            var nowT = DateTime.UtcNow;
+            double dt = lastFrameAt == DateTime.MinValue ? 16.667 : (nowT - lastFrameAt).TotalMilliseconds;
+            lastFrameAt = nowT;
+            dt = Math.Max(2, Math.Min(50, dt));
             bool sliding = slide != slideTarget;
             if (sliding)
             {
-                slide += (slideTarget - slide) * 0.28f;
+                slide += (slideTarget - slide) * Ease(0.28f, dt);
                 if (Math.Abs(slideTarget - slide) < 0.02f) slide = slideTarget;
                 if (slide >= 1f && slideTarget >= 1f)
                 {
@@ -1886,7 +2155,7 @@ namespace MacDock
             bool inside = mx >= left - 2 && mx <= right + 2 && my >= topZone && my <= H + 2;
             if (dragging) inside = true;
             float target = inside ? 1f : 0f;
-            mag += (target - mag) * 0.22f;
+            mag += (target - mag) * Ease(0.22f, dt);
             if (Math.Abs(target - mag) < 0.01f) mag = target;
             if (inside) lastMx = mx;
             hoverIdx = inside ? HitIndex(mx) : -1;
@@ -1902,10 +2171,11 @@ namespace MacDock
             lastCursor = c; lastMag = mag;
             if (same)
             {
-                if (++stillFrames > 40) { fast.Stop(); stillFrames = 0; idleSince = DateTime.Now; }
+                stillMs += dt;
+                if (stillMs > 650) { fast.Stop(); stillMs = 0; idleSince = DateTime.Now; }
                 return;
             }
-            stillFrames = 0;
+            stillMs = 0;
             DoLayout(lastMx, mag);
             Render();
             if (!inside && mag == 0f && !bouncing && !dragging && slide == slideTarget)
@@ -2565,91 +2835,24 @@ namespace MacDock
             addMode("Forzar modo Laptop (Batería y Eficiencia)", 2);
             opts.DropDownItems.Add(modeMenu);
 
-            addOpt("Modo Gaming / Render 0% CPU (pantalla completa y sin bordes)", cfg.GamingMode, () => { cfg.GamingMode = !cfg.GamingMode; cfg.Save(); CheckFullscreen(); });
-            addOpt("Batería de periféricos inalámbricos en la barra superior", cfg.PeripheralBattery, () =>
+            string lastSec = null;
+            foreach (var o in BuildOptions())
             {
-                cfg.PeripheralBattery = !cfg.PeripheralBattery; cfg.Save();
-                if (bar != null) bar.SetShowPeripheralBattery(cfg.PeripheralBattery);
-            });
-            opts.DropDownItems.Add(new ToolStripSeparator());
-
-            addOpt("Efecto lupa", cfg.Magnify, () => { cfg.Magnify = !cfg.Magnify; cfg.Save(); Relayout(); });
-            addOpt("Vista previa de ventanas al pasar el mouse", cfg.WindowPreviews, () => { cfg.WindowPreviews = !cfg.WindowPreviews; cfg.Save(); if (!cfg.WindowPreviews) ClosePreview(); });
-            addOpt("Soporte multi-monitor (dock y barra superior)", cfg.MultiMonitor, () =>
-            {
-                cfg.MultiMonitor = !cfg.MultiMonitor; cfg.Save();
-                if (!cfg.MultiMonitor) curScreen = Screen.PrimaryScreen;
-                Relayout();
-                if (appBarOn) SetAppBarPos();
-                if (bar != null) bar.SetMultiMonitor(cfg.MultiMonitor);
-            });
-            addOpt("Ocultar cuando una ventana lo tape", cfg.AutoHide && !cfg.ReserveSpace, () =>
-            {
-                cfg.AutoHide = !(cfg.AutoHide && !cfg.ReserveSpace);
-                if (cfg.AutoHide && cfg.ReserveSpace) { cfg.ReserveSpace = false; UnregisterAppBar(); }
-                cfg.Save();
-            });
-            addOpt("Ocultar automáticamente en videollamadas (Meet, Zoom, Teams)", cfg.AutoHideInMeetings, () =>
-            {
-                cfg.AutoHideInMeetings = !cfg.AutoHideInMeetings;
-                cfg.Save();
-            });
-            addOpt("Ocultar Dock temporalmente · Modo Reunión (Alt + Shift + D)", dockManualHidden, ToggleManualDockHidden);
-            if (!DeviceProfile.IsDesktop)
-            {
-                addOpt("Pantalla a 60 Hz con bateria (ahorro Laptop)", cfg.AutoRefresh, () =>
-                {
-                    cfg.AutoRefresh = !cfg.AutoRefresh; cfg.Save();
-                    lastPower = (PowerLineStatus)(-1); ApplyRefresh();
-                });
-                addOpt("App Nap: apps sin usar en modo eficiencia (con bateria)", cfg.AppNap, () =>
-                {
-                    cfg.AppNap = !cfg.AppNap; cfg.Save(); UpdateNap();
-                });
+                if (lastSec != null && o.Section != lastSec) opts.DropDownItems.Add(new ToolStripSeparator());
+                lastSec = o.Section;
+                addOpt(o.Text, o.Get(), o.Toggle);
             }
-            addOpt("Menu de Mac al hacer clic derecho en el escritorio", cfg.DesktopMenu, () => { cfg.DesktopMenu = !cfg.DesktopMenu; cfg.Save(); SetDesktopMenu(cfg.DesktopMenu); });
-            addOpt("Botones de Mac en todas las ventanas", cfg.MacButtons, () => { cfg.MacButtons = !cfg.MacButtons; cfg.Save(); SetMacButtons(cfg.MacButtons); });
-            addOpt("Abrir Finder en vez del Explorador", cfg.UseFinder, () => { cfg.UseFinder = !cfg.UseFinder; cfg.Save(); });
-            addOpt("Menú Inicio y búsqueda estilo macOS (tecla Windows)", cfg.MacStartMenu, () => { cfg.MacStartMenu = !cfg.MacStartMenu; cfg.Save(); });
-            addOpt("Spotlight con Alt + Espacio", cfg.SpotlightKey, () =>
-            {
-                cfg.SpotlightKey = !cfg.SpotlightKey; cfg.Save();
-                if (cfg.SpotlightKey) RegisterHotKey(Handle, 7, 0x0001 | 0x4000, 0x20); else UnregisterHotKey(Handle, 7);
-            });
-            addOpt("Vista rapida con Espacio en el Explorador", cfg.QuickLookExplorer, () =>
-            {
-                cfg.QuickLookExplorer = !cfg.QuickLookExplorer; cfg.Save();
-                if (cfg.QuickLookExplorer) SetKeyHook(true);
-                else SetKeyHook(false);
-            });
-            addOpt("Modo claro de dia, oscuro de noche", cfg.AutoTheme, () =>
-            {
-                cfg.AutoTheme = !cfg.AutoTheme; cfg.Save(); lookAt = DateTime.MinValue;
-            });
-            addOpt("Fondo dinamico segun la hora", cfg.DynWall, () =>
-            {
-                cfg.DynWall = !cfg.DynWall; cfg.Save(); lookAt = DateTime.MinValue;
-            });
-            addOpt("Barra superior estilo Mac", cfg.MenuBar, () =>
-            {
-                cfg.MenuBar = !cfg.MenuBar; cfg.Save(); SetMenuBar(cfg.MenuBar);
-            });
-            addOpt("Escritorio limpio (ocultar iconos)", !DesktopIcons.Visible, () => { DesktopIcons.Toggle(); deskIconsCached = DesktopIcons.Visible; });
-            addOpt("Esquinas activas (arriba-izq: ventanas, abajo-izq: escritorio)", cfg.HotCorners, () =>
-            {
-                cfg.HotCorners = !cfg.HotCorners; cfg.Save();
-            });
-            addOpt("Reservar espacio (las ventanas no lo tapan)", cfg.ReserveSpace, () =>
-            {
-                cfg.ReserveSpace = !cfg.ReserveSpace; cfg.Save();
-                if (cfg.ReserveSpace) RegisterAppBar(); else UnregisterAppBar();
-            });
+            opts.DropDownItems.Add(new ToolStripSeparator());
             addOpt("Editar apps del dock (carpeta)", false, () => Process.Start("explorer.exe", "\"" + appsDir + "\""));
             addOpt("Importar de nuevo apps de la barra", false, () => { ImportTaskbarPins(); ScheduleReload(); });
             Add(m, "Abrir Finder", () => Finder.OpenOrFocus(light, s));
             Add(m, "Buscar con Spotlight (Alt + Espacio)", () => Spotlight.Toggle(light, s));
+            Add(m, "Launchpad (Ctrl + Alt + L)", () => Launchpad.Toggle(s, light));
+            Add(m, "Mission Control (Ctrl + Alt + ↑)", () => MissionControl.Toggle(s, light));
             if (DockerRunning()) Add(m, "Apagar Docker y WSL (libera RAM y bateria)", () => StopDocker());
             m.Items.Add(opts);
+            Add(m, "Preferencias de MacDock…", () => OpenPreferences());
+            if (Updater.Available != null) Add(m, "Actualizar a MacDock " + Updater.Available.ToString(3), InstallUpdate);
             Add(m, "Cerrar dock y volver a la barra de Windows", () => Close());
 
             menuOpen = true;
@@ -2853,6 +3056,7 @@ namespace MacDock
                 slide = 1f; slideTarget = 1f; mag = 0f; hoverIdx = -1;
                 if (!hiddenFull) { hiddenFull = true; N.ShowWindow(Handle, 0); }
                 if (macBtns != null) macBtns.SetPaused(true);
+                if (altTab != null) altTab.Stop(); // sin gancho de teclado mientras juegas
                 slow.Interval = 2000;
                 try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
             }
@@ -2867,6 +3071,7 @@ namespace MacDock
                     if (macBtns != null) macBtns.SetPaused(false);
                     if (bar != null && cfg.PeripheralBattery) bar.RefreshPeripherals(false);
                     CheckTrashAsync();
+                    if (cfg.MacAltTab) SetAltTab(true);
                 }
             }
         }
@@ -3018,6 +3223,8 @@ namespace MacDock
                 return;
             }
             if (m.Msg == WM_TRASHCHANGED) { OnTrashChanged(); return; }
+            if (m.Msg == 0x0312 && m.WParam.ToInt32() >= 20 && m.WParam.ToInt32() <= 25) { OnShortcut(m.WParam.ToInt32()); return; }
+            if (msgPrefs != 0 && m.Msg == msgPrefs) { OpenPreferences(); return; }
             if (msgFinder != 0 && m.Msg == msgFinder) { Finder.OpenOrFocus(light, s); return; }
             if (msgSpot != 0 && m.Msg == msgSpot) { Spotlight.Toggle(light, s); return; }
             if (m.Msg == appBarMsg && appBarMsg != 0)
@@ -3051,7 +3258,9 @@ namespace MacDock
         {
             if (restored) return;
             restored = true;
-            try { slow.Stop(); fast.Stop(); edge.Stop(); } catch { }
+            try { slow.Stop(); fast.Stop(); fast.Dispose(); edge.Stop(); } catch { }
+            try { if (altTab != null) altTab.Stop(); } catch { }
+            try { if (updateTimer != null) updateTimer.Stop(); } catch { }
             try { UncloakTaskbar(true); } catch { }
             if (loweredRefresh) RestoreRefresh();
             try { nap.WakeAll(); } catch { }
@@ -3171,6 +3380,7 @@ namespace MacDock
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+            CaptureGuard.Apply(Handle); // ocultar en OBS/TikTok Live si esta activado
             try
             {
                 int round = 2; DwmSetWindowAttribute(Handle, 33, ref round, 4);

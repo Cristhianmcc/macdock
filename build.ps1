@@ -23,7 +23,7 @@ if (-not (Test-Path $snk)) {
     [IO.File]::WriteAllBytes($snk, $csp.ExportCspBlob($true))
 }
 
-$cs = "Native.cs", "Dock.cs", "Setup.cs", "Saver.cs", "Stack.cs", "MenuBar.cs", "Connectivity.cs", "Ui.cs", "FileOps.cs", "QuickLook.cs", "Spotlight.cs", "Finder.cs", "MacButtons.cs", "ShellMenu.cs", "Peripherals.cs" | ForEach-Object { Join-Path $src $_ }
+$cs = "Native.cs", "Dock.cs", "Setup.cs", "Saver.cs", "Stack.cs", "MenuBar.cs", "Connectivity.cs", "Ui.cs", "FileOps.cs", "QuickLook.cs", "Spotlight.cs", "Finder.cs", "MacButtons.cs", "ShellMenu.cs", "Peripherals.cs", "Features.cs", "Prefs.cs", "Updater.cs" | ForEach-Object { Join-Path $src $_ }
 
 # Nota de seguridad: NO incrustar ajustes.ps1 como recurso binario dentro del .exe.
 $res = @(
@@ -34,7 +34,7 @@ $res = @(
 $out = Join-Path $build "MacDock.exe"
 $wpfDir = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\WPF"
 $baseArgs = @("/nologo", "/target:winexe", "/platform:x64", "/optimize+", "/win32icon:$src\dock.ico", "/win32manifest:$src\app.manifest") + $res +
-            @("/out:$out", "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", "/r:System.Data.dll", "/r:System.Core.dll", "/r:Microsoft.CSharp.dll",
+            @("/out:$out", "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", "/r:System.Data.dll", "/r:System.Core.dll", "/r:Microsoft.CSharp.dll", "/r:System.IO.Compression.dll", "/r:System.IO.Compression.FileSystem.dll",
               "/r:$wpfDir\UIAutomationClient.dll", "/r:$wpfDir\UIAutomationTypes.dll")
 
 $argsWithKey = $baseArgs + @("/keyfile:$snk") + $cs
@@ -70,4 +70,7 @@ $zipDir = Join-Path $root "descargas"; New-Item -ItemType Directory -Force $zipD
 $zip = Join-Path $zipDir "MacDock-Instalador.zip"
 Remove-Item $zip -ErrorAction SilentlyContinue
 Compress-Archive -Path (Join-Path $dist "*") -DestinationPath $zip
+# Huella SHA-256 del instalador (MacDock la verifica antes de instalar una actualizacion)
+$hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+Set-Content -Path "$zip.sha256" -Value "$hash  MacDock-Instalador.zip" -Encoding Ascii
 Write-Host "Listo: $zip" -ForegroundColor Green

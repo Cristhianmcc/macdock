@@ -336,6 +336,8 @@ namespace MacDock
     // y nunca flote encima de otra ventana que este por delante.
     class ButtonOverlay : Form
     {
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); CaptureGuard.Apply(Handle); }
+
         [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out N.RECT r, int size);
         [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int v, int size);
         [DllImport("gdi32.dll")] static extern uint GetPixel(IntPtr dc, int x, int y);

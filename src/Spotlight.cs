@@ -27,6 +27,29 @@ namespace MacDock
 
         public static void SetPinCallback(Action<string> cb) { DockPinCallback = cb; }
 
+        // ---- API para Launchpad ----
+        public class AppEntry { public string Title, Path; }
+        public static void WarmAppIndex() { EnsureAppIndexAsync(); }
+        public static List<AppEntry> AppsSnapshot()
+        {
+            lock (Lock)
+            {
+                if (appIndex == null) return null;
+                return appIndex.Where(r => r.Kind == 0 && !string.IsNullOrEmpty(r.Path))
+                               .Select(r => new AppEntry { Title = r.Title, Path = r.Path })
+                               .OrderBy(a => a.Title, StringComparer.CurrentCultureIgnoreCase).ToList();
+            }
+        }
+        public static void LaunchApp(string path)
+        {
+            try
+            {
+                if (path.StartsWith("shell:", StringComparison.OrdinalIgnoreCase)) { Process.Start("explorer.exe", "\"" + path + "\""); return; }
+                FileOps.Open(path);
+            }
+            catch (Exception ex) { Program.Log(ex); }
+        }
+
         public static void Toggle(bool light, float s, Screen scr = null)
         {
             if (Current != null && !Current.IsDisposed) { Current.Close(); return; }
@@ -271,6 +294,7 @@ namespace MacDock
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+            CaptureGuard.Apply(Handle); // ocultar en OBS/TikTok Live si esta activado
             try
             {
                 int round = 2; DwmSetWindowAttribute(Handle, 33, ref round, 4);

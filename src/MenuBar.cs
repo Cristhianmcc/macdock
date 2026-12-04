@@ -17,6 +17,8 @@ namespace MacDock
     // Soporta multiples monitores y se dibuja solo cuando algo cambia (casi cero CPU).
     class MenuBar : Form
     {
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); CaptureGuard.Apply(Handle); }
+
         delegate void WinEventProc(IntPtr hook, uint ev, IntPtr hwnd, int obj, int child, uint thread, uint time);
         [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEventProc proc, uint pid, uint tid, uint flags);
         [DllImport("user32.dll")] static extern bool UnhookWinEvent(IntPtr h);
@@ -34,7 +36,32 @@ namespace MacDock
         System.Windows.Forms.Timer devChangeTimer;
         string appName = "Escritorio", title = "", lastKey = "", hoverId = "";
         IntPtr fgWnd = IntPtr.Zero;
-        RectangleF rLogo, rApp, rWinMenu, rWifi, rVol, rBat, rCc, rSpot, rClock, rTheme, rTray;
+        RectangleF rLogo, rApp, rWinMenu, rWifi, rVol, rBat, rCc, rSpot, rClock, rTheme, rTray, rStats;
+        public Action OpenPreferences;
+
+        // ---- CPU / GPU (opcional) ----
+        public bool ShowSystemStats;
+        System.Windows.Forms.Timer statsTimer;
+        public void SetShowSystemStats(bool on)
+        {
+            ShowSystemStats = on && !isSecondary;
+            if (ShowSystemStats)
+            {
+                if (statsTimer == null)
+                {
+                    statsTimer = new System.Windows.Forms.Timer { Interval = 2000 };
+                    statsTimer.Tick += (o, e) =>
+                    {
+                        if (full || IsDisposed) return; // juego en pantalla completa: no se muestrea nada
+                        HwStats.SampleAsync(() => { try { if (!IsDisposed && IsHandleCreated) BeginInvoke(new Action(() => Redraw(false))); } catch { } });
+                    };
+                }
+                statsTimer.Start();
+                HwStats.SampleAsync(null);
+            }
+            else if (statsTimer != null) statsTimer.Stop();
+            Redraw(true);
+        }
         List<KeyValuePair<RectangleF, PeripheralBattery>> rPeriphs = new List<KeyValuePair<RectangleF, PeripheralBattery>>();
         public bool ShowPeripheralBattery = true;
         public Action ToggleTheme;   // lo conecta el dock: cambia claro/oscuro
@@ -260,7 +287,8 @@ namespace MacDock
             int volBucket = (volMuted || volLvl <= 0.01f) ? 0 : (volLvl < 0.45f ? 1 : 2);
             var periphs = ShowPeripheralBattery ? PeripheralMonitor.GetSnapshot() : null;
             string pKey = ShowPeripheralBattery ? PeripheralMonitor.SnapshotKey(periphs) : "";
-            string key = appName + "|" + title + "|" + clock + "|" + (isDesk ? -1 : (int)(ps.BatteryLifePercent * 100)) + ps.PowerLineStatus + "|" + net + "|" + isEth + "|" + light + "|" + volBucket + "|" + pKey + "|" + hoverId;
+            string stats = ShowSystemStats ? HwStats.Text : "";
+            string key = stats + "|" + appName + "|" + title + "|" + clock + "|" + (isDesk ? -1 : (int)(ps.BatteryLifePercent * 100)) + ps.PowerLineStatus + "|" + net + "|" + isEth + "|" + light + "|" + volBucket + "|" + pKey + "|" + hoverId;
             if (!force && key == lastKey) return;
             lastKey = key;
             rPeriphs.Clear();
@@ -426,6 +454,17 @@ namespace MacDock
                         if (!net) using (var pen = new Pen(dim, 1.4f * s)) g.DrawLine(pen, rx, cy + ws.Height / 3, rx + ws.Width, cy - ws.Height / 3);
                         rx -= 16 * s;
 
+                        // CPU / GPU (opcional): clic = Administrador de tareas
+                        rStats = RectangleF.Empty;
+                        if (stats != "")
+                        {
+                            var sts = g.MeasureString(stats, fReg); rx -= sts.Width;
+                            rStats = new RectangleF(rx - 6 * s, 0, sts.Width + 12 * s, H);
+                            DrawHoverPill(g, rStats, "stats");
+                            g.DrawString(stats, fReg, dimB, rx, cy - sts.Height / 2);
+                            rx -= 16 * s;
+                        }
+
                         // sol / luna: en oscuro muestra la luna, en claro el sol. Un clic cambia el modo.
                         string th = light ? "\uE706" : "\uE708";
                         var ts = g.MeasureString(th, fIcon); rx -= ts.Width;
@@ -569,6 +608,7 @@ namespace MacDock
             if (rVol.Contains(pt)) return "vol";
             if (rWifi.Contains(pt)) return "wifi";
             if (rTheme.Contains(pt)) return "theme";
+            if (!rStats.IsEmpty && rStats.Contains(pt)) return "stats";
             if (rTray.Contains(pt)) return "tray";
             // Nota: rPeriphs se agrega en orden inverso (pi = Count - 1 .. 0)
             int cnt = rPeriphs.Count;
@@ -606,6 +646,7 @@ namespace MacDock
             try
             {
                 if (rTheme.Contains(e.Location)) { if (ToggleTheme != null) ToggleTheme(); }
+                else if (!rStats.IsEmpty && rStats.Contains(e.Location)) Process.Start("taskmgr.exe");
                 else if (rTray.Contains(e.Location))
                 {
                     if (ShowTray != null)
@@ -720,11 +761,7 @@ namespace MacDock
             Item(m, "Centro de Control...", () => ControlCenter.Toggle(s, light, new Point(X + (int)(200 * s), Y + H + (int)(6 * s)), targetScreen.Bounds, true, ToggleTheme));
             Item(m, "Configuración", () => Process.Start("ms-settings:"));
             Item(m, "Administrador de tareas", () => Process.Start("taskmgr.exe"));
-            Item(m, "Ajustes de Windows (MacDock)", () =>
-            {
-                string ps = Path.Combine(Program.DataDir, "ajustes.ps1");
-                if (File.Exists(ps)) Process.Start(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"), "-NoProfile -ExecutionPolicy Bypass -File \"" + ps + "\"");
-            });
+            Item(m, "Preferencias de MacDock…", () => { if (OpenPreferences != null) OpenPreferences(); });
             m.Items.Add(new ToolStripSeparator());
             Item(m, "Suspender", () => Application.SetSuspendState(PowerState.Suspend, false, false));
             Item(m, "Reiniciar...", () => { if (Confirm("reiniciar")) Process.Start(new ProcessStartInfo("shutdown.exe", "/r /t 0") { CreateNoWindow = true, UseShellExecute = false }); });
@@ -1361,6 +1398,7 @@ namespace MacDock
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+            CaptureGuard.Apply(Handle); // ocultar en OBS/TikTok Live si esta activado
             ApplyDwmTheme();
         }
 
@@ -2358,6 +2396,7 @@ namespace MacDock
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+            CaptureGuard.Apply(Handle); // ocultar en OBS/TikTok Live si esta activado
             try
             {
                 int round = 2; DwmSetWindowAttribute(Handle, 33, ref round, 4);
