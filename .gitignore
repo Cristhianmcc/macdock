@@ -1,3 +1,7 @@
 build/
 dist/
 *.log
+# Clave privada de firma del ensamblado: NUNCA subir al repositorio
+*.snk
+# Copias locales
+backup-antes-optimizar/

@@ -15,7 +15,8 @@ namespace MacDock
     // Pila "Escritorio" estilo Mac: muestra lo que hay en el escritorio agrupado por tipo, sin mover nada.
     class StackPopup : Form
     {
-        class Entry { public string Path, Name; public bool Dir; public string Group; public RectangleF Rect; }
+        class Entry { public string Path, Name; public bool Dir; public string Group; public RectangleF Rect; public volatile string Key; }
+        static int openStacks; bool counted;
 
         static readonly string[][] Groups = {
             new[] { "Carpetas" },
@@ -180,11 +181,13 @@ namespace MacDock
 
         void StartLoader()
         {
-            var list = entries.Select(x => x.Path).ToList();
+            var list = entries.ToList();
+            if (!counted) { counted = true; openStacks++; }
             int px = (int)Math.Ceiling(IconSz) <= 64 ? 64 : 96;
             lock (IconLock)
             {
-                if (Icons.Count > 900)
+                // Solo vaciar la cache si no hay otra pila abierta dibujando esos mismos bitmaps (antes: "Parameter is not valid")
+                if (Icons.Count > 900 && openStacks <= 1)
                 {
                     foreach (var old in Icons.Values) if (old != null) try { old.Dispose(); } catch { }
                     Icons.Clear();
@@ -193,10 +196,12 @@ namespace MacDock
             loader = new Thread(() =>
             {
                 int loaded = 0;
-                foreach (var p in list)
+                foreach (var en in list)
                 {
                     if (closing) return;
+                    string p = en.Path;
                     string key = p + "|" + SafeTime(p);
+                    en.Key = key; // se calcula una vez aqui (antes se leia la fecha del archivo en cada repintado)
                     lock (IconLock)
                     {
                         Bitmap existing;
@@ -271,7 +276,7 @@ namespace MacDock
             finally { draggingOut = false; downIdx = -1; Close(); }
         }
 
-        protected override void OnFormClosed(FormClosedEventArgs e) { closing = true; base.OnFormClosed(e); }
+        protected override void OnFormClosed(FormClosedEventArgs e) { closing = true; if (counted) { counted = false; openStacks--; } base.OnFormClosed(e); }
 
         protected override void OnKeyDown(KeyEventArgs e)
         {
@@ -456,7 +461,7 @@ namespace MacDock
                     if (e.Rect.Bottom < scroll || e.Rect.Top > scroll + Height) continue;
                     if (i == hover) using (var p = Round(RectangleF.Inflate(e.Rect, -3 * s, -3 * s), 8 * s)) g.FillPath(hovB, p);
                     var ir = new RectangleF(e.Rect.X + (e.Rect.Width - IconSz) / 2, e.Rect.Y + 8 * s, IconSz, IconSz);
-                    Bitmap ic; lock (IconLock) { Icons.TryGetValue(e.Path + "|" + SafeTime(e.Path), out ic); }
+                    Bitmap ic = null; string ek = e.Key; if (ek != null) lock (IconLock) { Icons.TryGetValue(ek, out ic); }
                     if (ic == null)
                     {
                         // Mientras termina de cargar la miniatura real, mostrar icono vectorial Mac (carpeta azul o documento) en vez de cuadro gris

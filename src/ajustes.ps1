@@ -148,7 +148,7 @@ function Status($n) {
         33 { return [bool](Get-RegValue "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons" "3") }
         35 { return (Has-Backup "powerplan|desktop") }
         36 { return (Get-DockOpt "DeviceMode") -eq "1" -and (Get-DockOpt "GamingMode") -ne "0" }
-        37 { return (Get-RegValue "HKCU:\System\GameConfigStore" "GameDVR_FSEBehaviorMode") -eq 2 }
+        37 { return ((Get-RegValue "HKCU:\Software\Microsoft\DirectX\UserGpuPreferences" "DirectXUserGlobalSettings") -match 'SwapEffectUpgradeEnable=1') -and (Get-RegValue "HKCU:\System\GameConfigStore" "GameDVR_Enabled") -eq 0 }
     }
     return $null
 }
@@ -250,9 +250,8 @@ function Apply($n) {
             Set-PowerIndex $SUB_VID $VID_ADAPT $true 1      # brillo adaptable (si la laptop tiene sensor)
             Write-Host "  Listo: con bateria la pantalla se atenua al minuto, se apaga a los 3 y la laptop duerme a los 15 (antes 2 horas)." -ForegroundColor Green
         }
-        32 { Apply-FinderLook; Write-Host "  Listo: el Explorador abre las carpetas con iconos grandes, sin grupos, y sin 'Inicio' en la barra lateral." -ForegroundColor Green }
+        32 { Apply-FinderLook; Write-Host "  Listo: el Explorador abre todas las carpetas en vista 'Detalles', sin grupos, y sin 'Inicio' en la barra lateral." -ForegroundColor Green }
         33 { if (Apply-BlueFolders) { Write-Host "  Listo: carpetas azules estilo Mac (se ven al reiniciar el Explorador)." -ForegroundColor Green } }
-        34 { Apply-DefenderExclusion }
         35 {
             $oldEA = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
@@ -261,6 +260,17 @@ function Apply($n) {
                     $curLine = @(powercfg /getactivescheme) -join " "
                     $curGuid = if ($curLine -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') { $Matches[1] } else { "381b4222-f694-41f0-9685-ff5bb260df2e" }
                     Add-Backup ([pscustomobject]@{ id = "powerplan|desktop"; t = "powerplan"; guid = $curGuid })
+                }
+                # Ryzen (sobre todo 7000/9000 con 2 CCD): el plan Balanceado + driver de chipset AMD es el que gestiona bien
+                # los nucleos preferidos y el boost. Maximo rendimiento no da mas FPS y sube consumo/temperatura en reposo.
+                $isAmd = $false
+                try { $isAmd = [bool]((Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1).Manufacturer -match 'AMD') } catch { }
+                if ($isAmd) {
+                    powercfg /setactive 381b4222-f694-41f0-9685-ff5bb260df2e | Out-Null
+                    try { Set-PowerIndex $SUB_PROC $PROC_MAX $false 100 } catch { }
+                    Write-Host "  CPU AMD detectada: se usa el plan Balanceado (recomendado por AMD; el boost y los nucleos preferidos funcionan mejor)." -ForegroundColor Cyan
+                    Write-Host "  Asegurate de tener instalado el driver de chipset de AMD actualizado." -ForegroundColor DarkGray
+                    return
                 }
                 # Buscar si ya existe un plan de "Maximo rendimiento" / "Ultimate" en powercfg /l
                 $schemes = @(powercfg /l)
@@ -293,12 +303,29 @@ function Apply($n) {
         }
         37 {
             Set-RegValue "HKCU:\System\GameConfigStore" "GameDVR_Enabled" 0
-            Set-RegValue "HKCU:\System\GameConfigStore" "GameDVR_FSEBehaviorMode" 2
-            Set-RegValue "HKCU:\System\GameConfigStore" "GameDVR_HonorUserFSEBehaviorMode" 1
             Set-RegValue "HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR" "AppCaptureEnabled" 0
-            Set-RegValue "HKCU:\Software\GameBar" "AutoGameModeEnabled" 1
-            Set-RegValue "HKCU:\Software\GameBar" "AllowAutoGameMode" 1
-            Write-Host "  Listo: Modo Juego de Windows 11 optimizado para pantalla completa y ventana sin bordes (sin superposicion DVR)." -ForegroundColor Green
+            Set-RegValue "HKCU:\Software\Microsoft\GameBar" "AutoGameModeEnabled" 1
+            Set-RegValue "HKCU:\Software\Microsoft\GameBar" "AllowAutoGameMode" 1
+            # Ya NO se desactivan las "optimizaciones de pantalla completa" para todos los juegos (GameDVR_FSEBehaviorMode=2):
+            # en Windows 11 eso puede chocar con el modelo flip / Optimizaciones para juegos en ventana. Si un juego concreto
+            # lo necesita, se desactiva solo en ese .exe (Propiedades > Compatibilidad).
+            # Se conservan las demas opciones que ya tuvieras (ej. AutoHDR) y solo se agregan VRR + Optimizaciones en ventana.
+            $dxKey = "HKCU:\Software\Microsoft\DirectX\UserGpuPreferences"
+            $cur = [string](Get-RegValue $dxKey "DirectXUserGlobalSettings")
+            $parts = [ordered]@{}
+            foreach ($kv in ($cur -split ';')) { if ($kv -match '^\s*([^=]+)=(.*)$') { $parts[$Matches[1].Trim()] = $Matches[2].Trim() } }
+            $parts["VRROptimizeEnable"] = "1"; $parts["SwapEffectUpgradeEnable"] = "1"
+            $val = (($parts.Keys | ForEach-Object { "$_=$($parts[$_])" }) -join ';') + ';'
+            Set-RegValue $dxKey "DirectXUserGlobalSettings" $val "String"
+            # Si una version anterior de este menu desactivo las optimizaciones de pantalla completa, devolverlas a como estaban
+            foreach ($nm in "GameDVR_FSEBehaviorMode", "GameDVR_HonorUserFSEBehaviorMode") {
+                $b = Load-Backup | Where-Object { $_.id -eq "reg|HKCU:\System\GameConfigStore|$nm" } | Select-Object -First 1
+                if ($b) {
+                    if ($b.existed) { New-ItemProperty -Path "HKCU:\System\GameConfigStore" -Name $nm -Value ([int]$b.value) -PropertyType DWord -Force | Out-Null }
+                    else { Remove-ItemProperty -Path "HKCU:\System\GameConfigStore" -Name $nm -ErrorAction SilentlyContinue }
+                }
+            }
+            Write-Host "  Listo: Modo Juego activo, sin grabacion DVR de fondo y con VRR + Optimizaciones para juegos en ventana." -ForegroundColor Green
         }
         4 { Apply-Gpu }
         5 { Apply-Startup }
@@ -593,9 +620,10 @@ function New-DynamicWallpapers {
     foreach ($v in "amanecer", "dia", "atardecer", "noche") { New-MacWallpaper (Join-Path $fd "$v.png") $v }
 }
 
-# 32: Explorador mas parecido a Finder: iconos grandes en todas las carpetas, sin agrupar, sin "Inicio" en la barra lateral
+# 32: Explorador con vista 'Detalles' predeterminada en todas las carpetas, sin agrupar, sin "Inicio" en la barra lateral
 $FolderTypes = @("{5C4F28B5-F869-4E84-8E60-F11DB97C5CC7}", "{7D49D726-3C21-4F05-99AA-FDC2C9474656}", "{B3690E58-E961-423B-B687-386EBFD83239}",
-                 "{885A186E-A440-4ADA-A3BA-D2D02E54E5E3}", "{94D6DDCC-4A68-4175-A374-BD584A510B78}", "{5FA96407-7E77-483C-AC93-691D05850DE8}")
+                 "{885A186E-A440-4ADA-B12B-DB871B942259}", "{885A186E-A440-4ADA-A3BA-D2D02E54E5E3}", "{94D6DDCC-4A68-4175-A374-BD584A510B78}",
+                 "{5FA96407-7E77-483C-AC93-691D05850DE8}", "{7FDE1A1E-8B31-49A5-93B8-6BE14CFA4943}", "{24CCB8A6-C45A-477D-B940-3382B9225668}")
 $BagsKey = "HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell"
 function Apply-FinderLook {
     $bak = Join-Path $Dir "vistas-carpetas-respaldo.reg"
@@ -607,9 +635,9 @@ function Apply-FinderLook {
         $k = "HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags\AllFolders\Shell\$ft"
         New-Item -Path $k -Force | Out-Null
         Set-ItemProperty $k "FolderType" $ft
-        Set-ItemProperty $k "Mode" 1 -Type DWord               # iconos
-        Set-ItemProperty $k "LogicalViewMode" 3 -Type DWord    # iconos
-        Set-ItemProperty $k "IconSize" 96 -Type DWord          # iconos grandes
+        Set-ItemProperty $k "Mode" 4 -Type DWord               # vista Detalles (FVM_DETAILS)
+        Set-ItemProperty $k "LogicalViewMode" 1 -Type DWord    # vista Detalles (FLVM_DETAILS)
+        Set-ItemProperty $k "IconSize" 16 -Type DWord          # tamano de icono para Detalles
         Set-ItemProperty $k "GroupView" 0 -Type DWord          # sin grupos (Descargas ya no se agrupa por fecha)
         Set-ItemProperty $k "GroupByKey:PID" 0 -Type DWord
         Set-ItemProperty $k "GroupByDirection" 1 -Type DWord
@@ -675,7 +703,7 @@ function Invoke-Admin([string]$script) {
 function Apply-BlueFolders {
     New-BlueFolderIcon
     Write-Host "  Windows te pedira permiso de administrador (una sola vez) para cambiar el icono de las carpetas." -ForegroundColor Cyan
-    $ok = Invoke-Admin "New-Item -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons' -Force | Out-Null; Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons' -Name '3' -Value '$FolderIco,0'; Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons' -Name '4' -Value '$FolderIco,0'; try { Add-MpPreference -ExclusionPath '$Dir' -ErrorAction SilentlyContinue } catch {}"
+    $ok = Invoke-Admin "New-Item -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons' -Force | Out-Null; Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons' -Name '3' -Value '$FolderIco,0'; Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons' -Name '4' -Value '$FolderIco,0'"
     if (-not $ok) { Write-Host "  No se aplico (se cancelo el permiso de administrador)." -ForegroundColor Yellow; return $false }
     Add-Backup ([pscustomobject]@{ id = "blue"; t = "blue" })
     Start-Process ie4uinit.exe -ArgumentList "-show" -WindowStyle Hidden
@@ -683,15 +711,16 @@ function Apply-BlueFolders {
     return $true
 }
 
-function Apply-DefenderExclusion {
-    Write-Host "  Windows te pedira permiso de administrador para agregar MacDock a las exclusiones de Windows Defender." -ForegroundColor Cyan
-    $ok = Invoke-Admin "Add-MpPreference -ExclusionPath '$Dir' -ErrorAction Stop"
-    if ($ok) { Write-Host "  Listo: la carpeta '$Dir' quedo protegida en Windows Defender para que no se borre al reiniciar." -ForegroundColor Green }
-    else { Write-Host "  No se pudo agregar la exclusion (permiso cancelado o antivirus de terceros)." -ForegroundColor Yellow }
-}
-
-# 4: grafica Intel para apps del dia a dia
+# 4: grafica integrada para apps del dia a dia (solo laptops)
 function Apply-Gpu {
+    # En un PC de escritorio el monitor va conectado a la tarjeta dedicada: mandar apps a la integrada obliga a copiar
+    # cada frame entre tarjetas y empeora el rendimiento y la latencia. Solo tiene sentido en laptops.
+    $hasBattery = $false
+    try { $hasBattery = [bool](Get-CimInstance Win32_Battery -ErrorAction Stop) } catch { }
+    if (-not $hasBattery) {
+        Write-Host "  Esta opcion es solo para laptops. En un PC de escritorio empeoraria el rendimiento (el monitor esta en la grafica dedicada)." -ForegroundColor Yellow
+        return
+    }
     $gpuKey = "HKCU:\Software\Microsoft\DirectX\UserGpuPreferences"
     $skip = '\\Windows\\|\\NVIDIA|steam|\\Games\\|epic|riot|obs64|Adobe Premiere|DaVinci|Resolve|blender'
     $apps = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Path } |
@@ -706,13 +735,13 @@ function Apply-Gpu {
     $apps = @(@($apps) + @($docked) | Where-Object { $_ } | Sort-Object -Unique)
     if ($apps.Count -eq 0) { Write-Host "  No encontre apps abiertas." ; return }
     Write-Host ""
-    Write-Host "  Apps que usaran la grafica Intel (gasta mucho menos que la NVIDIA):" -ForegroundColor Cyan
+    Write-Host "  Apps que usaran la grafica integrada (gasta mucho menos que la dedicada):" -ForegroundColor Cyan
     for ($i = 0; $i -lt $apps.Count; $i++) {
         $cur = Get-RegValue $gpuKey $apps[$i]
-        $m = if ($cur -match 'GpuPreference=1') { "[Intel] " } elseif ($cur -match 'GpuPreference=2') { "[NVIDIA]" } else { "        " }
+        $m = if ($cur -match 'GpuPreference=1') { "[Integ.]" } elseif ($cur -match 'GpuPreference=2') { "[Dedic.]" } else { "        " }
         Write-Host ("  {0,2}. {1} {2}" -f ($i + 1), $m, [IO.Path]::GetFileNameWithoutExtension($apps[$i]))
     }
-    Write-Host "  (Los juegos, editores de video y Steam no aparecen: esos conviene dejarlos con la NVIDIA.)" -ForegroundColor DarkGray
+    Write-Host "  (Los juegos, editores de video y Steam no aparecen: esos conviene dejarlos con la grafica dedicada.)" -ForegroundColor DarkGray
     $ans = Read-Host "  Numeros separados por coma, T = todas, Enter = cancelar"
     if (-not $ans) { return }
     $sel = if ($ans.Trim().ToUpper() -eq "T") { 0..($apps.Count - 1) } else { $ans -split ',' | ForEach-Object { [int]$_.Trim() - 1 } | Where-Object { $_ -ge 0 -and $_ -lt $apps.Count } }
@@ -762,9 +791,79 @@ function Apply-Startup {
 }
 
 # ---------------- revertir ----------------
+function Reset-MacOverrides {
+    try {
+        # 1) Cursores: si sigue puesto el cursor de Mac o tamano 40, volver al esquema Windows Aero original y tamano 32
+        $curKey = "HKCU:\Control Panel\Cursors"
+        $curArrow = [string](Get-RegValue $curKey "Arrow")
+        $curDef = [string](Get-RegValue $curKey "(default)")
+        if ($curDef -eq "MacDock" -or $curArrow -like "*mac-flecha.cur*" -or (Get-RegValue $curKey "CursorBaseSize") -eq 40) {
+            $aero = (Get-RegValue "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Control Panel\Cursors\Schemes" "Windows Aero") -split ','
+            for ($i = 0; $i -lt $CursorNames.Count -and $i -lt $aero.Count; $i++) {
+                if ($aero[$i].Trim()) { New-ItemProperty -Path $curKey -Name $CursorNames[$i] -Value $aero[$i].Trim() -PropertyType ExpandString -Force | Out-Null }
+            }
+            New-ItemProperty -Path $curKey -Name "(default)" -Value "Windows Default" -PropertyType String -Force | Out-Null
+            New-ItemProperty -Path $curKey -Name "CursorBaseSize" -Value 32 -PropertyType DWord -Force | Out-Null
+            [AjW.Spi]::SpiPtr(0x57, 0, [IntPtr]::Zero, 3) | Out-Null
+        }
+
+        # 2) Fondo de pantalla: si apunta a la carpeta MacDock o a un archivo borrado, restaurar el fondo oficial de Windows
+        $wp = [string](Get-RegValue "HKCU:\Control Panel\Desktop" "WallPaper")
+        if ($wp -like "*\MacDock\*" -or ($wp -and -not (Test-Path $wp))) {
+            $defWall = "$env:WINDIR\Web\Wallpaper\Windows\img0.jpg"
+            if (Test-Path $defWall) {
+                New-ItemProperty -Path "HKCU:\Control Panel\Desktop" -Name "WallPaper" -Value $defWall -PropertyType String -Force | Out-Null
+                [AjW.Spi]::SpiStr(0x14, 0, $defWall, 3) | Out-Null
+            }
+        }
+
+        # 3) Suavizado de texto: volver a ClearType estandar de Windows (FontSmoothingType = 2)
+        New-ItemProperty -Path "HKCU:\Control Panel\Desktop" -Name "FontSmoothing" -Value "2" -PropertyType String -Force | Out-Null
+        New-ItemProperty -Path "HKCU:\Control Panel\Desktop" -Name "FontSmoothingType" -Value 2 -PropertyType DWord -Force | Out-Null
+        New-ItemProperty -Path "HKCU:\Control Panel\Desktop" -Name "MenuShowDelay" -Value "400" -PropertyType String -Force | Out-Null
+        [AjW.Spi]::SpiPtr(0x200B, 0, [IntPtr]2, 3) | Out-Null
+        [AjW.Spi]::SpiPtr(0x006B, 400, [IntPtr]::Zero, 3) | Out-Null
+
+        # 4) Menu de clic derecho de Windows 11 y barra lateral del Explorador (Inicio y Galeria)
+        Remove-Item -Path "HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}" -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path "HKCU:\Software\Classes\CLSID\{f874310e-b6b7-47dc-bc84-b9e6b38f5903}" -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path "HKCU:\Software\Classes\CLSID\{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}" -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path "HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags\AllFolders\Shell" -Recurse -Force -ErrorAction SilentlyContinue
+
+        # 5) Menu Inicio y Explorador
+        New-ItemProperty -Path $adv -Name "Start_Layout" -Value 0 -PropertyType DWord -Force | Out-Null
+        New-ItemProperty -Path $adv -Name "Start_TrackDocs" -Value 1 -PropertyType DWord -Force | Out-Null
+        New-ItemProperty -Path $adv -Name "Start_TrackProgs" -Value 1 -PropertyType DWord -Force | Out-Null
+        New-ItemProperty -Path $adv -Name "Start_IrisRecommendations" -Value 1 -PropertyType DWord -Force | Out-Null
+        New-ItemProperty -Path $adv -Name "Start_AccountNotifications" -Value 1 -PropertyType DWord -Force | Out-Null
+        Remove-ItemProperty -Path "HKCU:\Software\Policies\Microsoft\Windows\Explorer" -Name "HideRecommendedSection" -ErrorAction SilentlyContinue
+
+        # 6) Sonidos del sistema: si estaba en silencio (.None), restaurar .Default
+        if ((Get-RegValue "HKCU:\AppEvents\Schemes" "(default)") -eq ".None") {
+            New-ItemProperty -Path "HKCU:\AppEvents\Schemes" -Name "(default)" -Value ".Default" -PropertyType String -Force | Out-Null
+            Get-ChildItem "HKCU:\AppEvents\Schemes\Apps" -ErrorAction SilentlyContinue | ForEach-Object {
+                Get-ChildItem $_.PSPath -ErrorAction SilentlyContinue | ForEach-Object {
+                    $defK = Join-Path $_.PSPath ".Default"
+                    $curK = Join-Path $_.PSPath ".Current"
+                    if ((Test-Path $defK) -and (Test-Path $curK)) {
+                        $dv = (Get-ItemProperty $defK -Name "(default)" -ErrorAction SilentlyContinue)."(default)"
+                        if ($dv) { Set-ItemProperty $curK -Name "(default)" -Value $dv -ErrorAction SilentlyContinue }
+                    }
+                }
+            }
+        }
+
+        # 7) Carpetas azules en HKLM (si estaban activas)
+        $si = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons"
+        if ((Test-Path $si) -and ((Get-RegValue $si "3") -like "*carpeta-azul*" -or (Get-RegValue $si "4") -like "*carpeta-azul*")) {
+            Invoke-Admin "Remove-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons' -Name '3','4' -ErrorAction SilentlyContinue" | Out-Null
+            Start-Process ie4uinit.exe -ArgumentList "-show" -WindowStyle Hidden
+        }
+    } catch { }
+}
+
 function Revert-All {
     $list = @(Load-Backup)
-    if ($list.Count -eq 0) { Write-Host "  No hay nada que revertir." ; return }
     [array]::Reverse($list)
     foreach ($e in $list) {
         try {
@@ -803,22 +902,22 @@ function Revert-All {
                     $script:NeedExplorerRestart = $true
                 }
                 "lock" {
-                    # si Windows Spotlight estaba activo, ya vuelve solo; si habia una imagen, se restaura
                     if ((Get-RegValue $cdm "RotatingLockScreenEnabled") -ne 1 -and (Test-Path $e.orig)) { Set-LockImage $e.orig }
                 }
             }
         } catch { Write-Host "  (no se pudo revertir $($e.id): $($_.Exception.Message))" -ForegroundColor Yellow }
     }
-    powercfg /setactive SCHEME_CURRENT | Out-Null
+    Reset-MacOverrides
+    powercfg /setactive SCHEME_CURRENT 2>$null | Out-Null
     try { Refresh-Look } catch { }
-    Remove-Item $BackupFile -Force
+    if (Test-Path $BackupFile) { Remove-Item $BackupFile -Force -ErrorAction SilentlyContinue }
     if (Get-Process MacDock -ErrorAction SilentlyContinue) { Restart-Dock }
     $script:NeedExplorerRestart = $true
     Write-Host "  Listo: todo lo de este menu volvio a como estaba." -ForegroundColor Green
 }
 
 # ---------------- menu ----------------
-if ($Revertir) { if (Test-Path $BackupFile) { Revert-All }; return }
+if ($Revertir) { Revert-All; return }
 if ($NoMenu) { return }
 while ($true) {
     Clear-Host
@@ -827,9 +926,9 @@ while ($true) {
     Write-Host "  Sin administrador. Todo se puede deshacer con R." -ForegroundColor DarkGray
     Write-Host ""
     Write-Host "  PC DE ESCRITORIO (ALTO RENDIMIENTO Y GAMING)" -ForegroundColor Yellow
-    Write-Host "  35. $(Mark 35) Plan de Energia en Alto / Maximo Rendimiento (CPU 100% con Turbo activo)"
+    Write-Host "  35. $(Mark 35) Plan de Energia para rendimiento (Balanceado en AMD Ryzen, Maximo en Intel)"
     Write-Host "  36. $(Mark 36) MacDock en Modo PC de Escritorio + Gaming 0% CPU (pantalla completa y sin bordes)"
-    Write-Host "  37. $(Mark 37) Optimizar Windows 11 para Gaming sin bordes (Game Mode ON, sin DVR)"
+    Write-Host "  37. $(Mark 37) Optimizar Windows 11 para Gaming (Game Mode ON, sin DVR, VRR + juegos en ventana)"
     Write-Host "   5.          Elegir que programas arrancan al prender la PC"
     Write-Host "  12. $(Mark 12) Apps de la tienda sin correr en segundo plano"
     Write-Host "  13. $(Mark 13) Xbox Game Bar sin grabar en segundo plano"
@@ -838,7 +937,7 @@ while ($true) {
     Write-Host "   1. $(Mark 1) Pantalla a 60 Hz con bateria (144 Hz enchufado, automatico)"
     Write-Host "   2. $(Mark 2) Sin Turbo Boost con bateria (menos calor, bastante mas bateria)"
     Write-Host "   3. $(Mark 3) Hibernar al cerrar la tapa con bateria (no gasta en la noche)"
-    Write-Host "   4.          Apps del dia a dia con la grafica Intel en vez de la NVIDIA"
+    Write-Host "   4.          Apps del dia a dia con la grafica integrada (solo laptops)"
     Write-Host "  11. $(Mark 11) App Nap: apps que no usas en modo eficiencia (como Mac)"
     Write-Host "  30. $(Mark 30) Ahorro de energia automatico desde el 40%"
     Write-Host "  31. $(Mark 31) Con bateria: pantalla se apaga a los 3 min y duerme a los 15"
@@ -868,12 +967,11 @@ while ($true) {
     Write-Host "  27. $(Mark 27) Modo claro de dia y oscuro de noche (automatico)"
     Write-Host "  28. $(Mark 28) Fondo dinamico: cambia con la hora del dia"
     Write-Host "  29. $(Mark 29) Notificaciones tranquilas (sin sonido ni sugerencias)"
-    Write-Host "  32. $(Mark 32) Explorador tipo Finder: iconos grandes, sin grupos"
+    Write-Host "  32. $(Mark 32) Explorador: vista 'Detalles' predeterminada en todas las carpetas, sin grupos"
     Write-Host "  33. $(Mark 33) Carpetas azules estilo Mac (pide administrador una vez)"
     Write-Host ""
-    Write-Host "  PRIVACIDAD Y SEGURIDAD" -ForegroundColor Yellow
+    Write-Host "  PRIVACIDAD" -ForegroundColor Yellow
     Write-Host "  10. $(Mark 10) Sin publicidad personalizada ni sugerencias de Microsoft"
-    Write-Host "  34.          Proteger carpeta de MacDock en Windows Defender (evita borrado al reiniciar)"
     Write-Host ""
     Write-Host "   P. PERFIL PC DE ESCRITORIO: Maximo Rendimiento, Gaming sin bordes, Velocidad y Privacidad (6-8, 10, 12-16, 35-37)" -ForegroundColor Green
     Write-Host "   L. PERFIL LAPTOP: Ahorro de Bateria, 60 Hz en bateria, App Nap y Velocidad (1-3, 6-8, 10-16, 30, 31)" -ForegroundColor Cyan
@@ -881,7 +979,7 @@ while ($true) {
     Write-Host "   R. Revertir todo lo aplicado con este menu"
     Write-Host "   S. Salir"
     Write-Host ""
-    $op = (Read-Host "  Elige una opcion (puedes poner varias: P, M, 34 o numeros)").Trim().ToUpper()
+    $op = (Read-Host "  Elige una opcion (puedes poner varias: P, L, M o numeros)").Trim().ToUpper()
     if ($op -eq "S" -or $op -eq "") { break }
     try {
         if ($op -eq "R") { Revert-All }

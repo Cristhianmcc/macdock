@@ -96,23 +96,74 @@ namespace MacDock
         public int Count { get { return napped.Count; } }
     }
 
-    // Que procesos estan reproduciendo sonido ahora mismo (Core Audio).
+    class AudioEndpoint
+    {
+        public string Id;
+        public string RawName;
+        public string DisplayName;
+        public string Subtitle;
+        public bool IsDefault;
+        public bool IsHeadset;
+        public bool IsVirtual;
+    }
+
+    // Que procesos estan reproduciendo sonido ahora mismo (Core Audio), volumen maestro y cambio de salida en 1 clic.
     static class AudioSessions
     {
         [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class MMDeviceEnumeratorCo { }
+        [ComImport, Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")] class PolicyConfigClientCo { }
 
         [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface IMMDeviceEnumerator
         {
-            [PreserveSig] int EnumAudioEndpoints(int flow, int mask, out IntPtr devices);
+            [PreserveSig] int EnumAudioEndpoints(int flow, int mask, out IMMDeviceCollection devices);
             [PreserveSig] int GetDefaultAudioEndpoint(int flow, int role, out IMMDevice dev);
+        }
+
+        [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IMMDeviceCollection
+        {
+            [PreserveSig] int GetCount(out uint count);
+            [PreserveSig] int Item(uint index, out IMMDevice dev);
         }
 
         [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface IMMDevice
         {
             [PreserveSig] int Activate(ref Guid iid, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o);
+            [PreserveSig] int OpenPropertyStore(int access, out IPropertyStore props);
+            [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+            [PreserveSig] int GetState(out int state);
         }
+
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IPropertyStore
+        {
+            [PreserveSig] int GetCount(out uint count);
+            [PreserveSig] int GetAt(uint index, out PROPERTYKEY key);
+            [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT val);
+        }
+
+        [ComImport, Guid("F8679F50-850A-41CF-9C72-430F290290C8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IPolicyConfig
+        {
+            [PreserveSig] int GetMixFormat(string id, out IntPtr p);
+            [PreserveSig] int GetDeviceFormat(string id, int def, out IntPtr p);
+            [PreserveSig] int ResetDeviceFormat(string id);
+            [PreserveSig] int SetDeviceFormat(string id, IntPtr ep, IntPtr mix);
+            [PreserveSig] int GetProcessingPeriod(string id, int def, out long defP, out long minP);
+            [PreserveSig] int SetProcessingPeriod(string id, ref long p);
+            [PreserveSig] int GetShareMode(string id, out IntPtr mode);
+            [PreserveSig] int SetShareMode(string id, IntPtr mode);
+            [PreserveSig] int GetPropertyValue(string id, ref PROPERTYKEY k, out PROPVARIANT v);
+            [PreserveSig] int SetPropertyValue(string id, ref PROPERTYKEY k, ref PROPVARIANT v);
+            [PreserveSig] int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string id, int role);
+            [PreserveSig] int SetEndpointVisibility([MarshalAs(UnmanagedType.LPWStr)] string id, int visible);
+        }
+
+        [StructLayout(LayoutKind.Sequential)] struct PROPERTYKEY { public Guid fmtid; public uint pid; }
+        [StructLayout(LayoutKind.Sequential)] struct PROPVARIANT { public short vt, r1, r2, r3; public IntPtr v1, v2; }
+        [DllImport("ole32.dll")] static extern int PropVariantClear(ref PROPVARIANT pv);
 
         [ComImport, Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface IAudioSessionManager2
@@ -197,23 +248,37 @@ namespace MacDock
             [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool pbMute);
         }
 
-        public static float GetMasterVolume(out bool muted)
+        static float cachedVol = 0.5f;
+        static bool cachedMuted = false;
+        static DateTime volCachedAt = DateTime.MinValue;
+
+        public static void InvalidateVolumeCache() { volCachedAt = DateTime.MinValue; }
+
+        public static float GetMasterVolume(out bool muted, bool forceRefresh = false)
         {
+            if (!forceRefresh && (DateTime.Now - volCachedAt).TotalMilliseconds < 2500)
+            {
+                muted = cachedMuted;
+                return cachedVol;
+            }
             muted = false;
             IMMDeviceEnumerator en = null; IMMDevice dev = null; IAudioEndpointVolume ep = null;
             try
             {
                 en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
-                if (en.GetDefaultAudioEndpoint(0, 1, out dev) != 0 || dev == null) return 0.5f;
+                if (en.GetDefaultAudioEndpoint(0, 1, out dev) != 0 || dev == null) return cachedVol;
                 Guid iid = typeof(IAudioEndpointVolume).GUID; object o;
-                if (dev.Activate(ref iid, 23, IntPtr.Zero, out o) != 0 || o == null) return 0.5f;
+                if (dev.Activate(ref iid, 23, IntPtr.Zero, out o) != 0 || o == null) return cachedVol;
                 ep = (IAudioEndpointVolume)o;
                 float lvl = 0.5f;
                 ep.GetMasterVolumeLevelScalar(out lvl);
                 ep.GetMute(out muted);
-                return Math.Max(0f, Math.Min(1f, lvl));
+                cachedVol = Math.Max(0f, Math.Min(1f, lvl));
+                cachedMuted = muted;
+                volCachedAt = DateTime.Now;
+                return cachedVol;
             }
-            catch { return 0.5f; }
+            catch { muted = cachedMuted; return cachedVol; }
             finally
             {
                 if (ep != null) Marshal.ReleaseComObject(ep);
@@ -233,8 +298,18 @@ namespace MacDock
                 if (dev.Activate(ref iid, 23, IntPtr.Zero, out o) != 0 || o == null) return;
                 ep = (IAudioEndpointVolume)o;
                 Guid ctx = Guid.Empty;
-                if (level >= 0f) ep.SetMasterVolumeLevelScalar(Math.Max(0f, Math.Min(1f, level)), ref ctx);
-                if (mute.HasValue) ep.SetMute(mute.Value, ref ctx);
+                if (level >= 0f)
+                {
+                    float cl = Math.Max(0f, Math.Min(1f, level));
+                    ep.SetMasterVolumeLevelScalar(cl, ref ctx);
+                    cachedVol = cl;
+                }
+                if (mute.HasValue)
+                {
+                    ep.SetMute(mute.Value, ref ctx);
+                    cachedMuted = mute.Value;
+                }
+                volCachedAt = DateTime.Now;
             }
             catch { }
             finally
@@ -242,6 +317,135 @@ namespace MacDock
                 if (ep != null) Marshal.ReleaseComObject(ep);
                 if (dev != null) Marshal.ReleaseComObject(dev);
                 if (en != null) Marshal.ReleaseComObject(en);
+            }
+        }
+
+        // Lista todas las salidas de audio activas (audifonos, parlantes, monitores HDMI/DP, cables virtuales) sin abrir configuracion de Windows
+        public static List<AudioEndpoint> GetOutputDevices()
+        {
+            var list = new List<AudioEndpoint>();
+            IMMDeviceEnumerator en = null; IMMDeviceCollection col = null; IMMDevice defDev = null;
+            try
+            {
+                en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
+                string defId = "";
+                if (en.GetDefaultAudioEndpoint(0, 1, out defDev) == 0 && defDev != null)
+                {
+                    defDev.GetId(out defId);
+                    Marshal.ReleaseComObject(defDev); defDev = null;
+                }
+                if (en.EnumAudioEndpoints(0, 1, out col) != 0 || col == null) return list;
+                uint count; col.GetCount(out count);
+                var pkeyName = new PROPERTYKEY { fmtid = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), pid = 14 };
+                for (uint i = 0; i < count; i++)
+                {
+                    IMMDevice d = null; IPropertyStore st = null;
+                    try
+                    {
+                        if (col.Item(i, out d) != 0 || d == null) continue;
+                        string id; if (d.GetId(out id) != 0 || string.IsNullOrEmpty(id)) continue;
+                        string raw = "";
+                        if (d.OpenPropertyStore(0, out st) == 0 && st != null)
+                        {
+                            PROPVARIANT pv;
+                            if (st.GetValue(ref pkeyName, out pv) == 0)
+                            {
+                                if (pv.vt == 31 && pv.v1 != IntPtr.Zero) raw = Marshal.PtrToStringUni(pv.v1) ?? "";
+                                PropVariantClear(ref pv);
+                            }
+                        }
+                        if (string.IsNullOrEmpty(raw)) continue;
+                        list.Add(BuildEndpoint(id, raw, string.Equals(id, defId, StringComparison.OrdinalIgnoreCase)));
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (st != null) Marshal.ReleaseComObject(st);
+                        if (d != null) Marshal.ReleaseComObject(d);
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (defDev != null) Marshal.ReleaseComObject(defDev);
+                if (col != null) Marshal.ReleaseComObject(col);
+                if (en != null) Marshal.ReleaseComObject(en);
+            }
+            // Ordenar: dispositivos fisicos primero (auriculares y parlantes/monitor), cables virtuales al final
+            list.Sort((a, b) =>
+            {
+                if (a.IsVirtual != b.IsVirtual) return a.IsVirtual ? 1 : -1;
+                if (a.IsHeadset != b.IsHeadset) return a.IsHeadset ? -1 : 1;
+                return string.Compare(a.DisplayName, b.DisplayName, StringComparison.CurrentCultureIgnoreCase);
+            });
+            return list;
+        }
+
+        static AudioEndpoint BuildEndpoint(string id, string raw, bool isDef)
+        {
+            string low = raw.ToLowerInvariant();
+            bool isVirt = low.Contains("vb-audio") || low.Contains("virtual cable") || low.Contains("voicemeeter") ||
+                          low.Contains("steam streaming") || low.Contains("sonar") || low.Contains("nvidia broadcast");
+            bool isHead = !isVirt && (low.Contains("hs80") || low.Contains("corsair") || low.Contains("headset") ||
+                          low.Contains("headphone") || low.Contains("auricular") || low.Contains("audífono") ||
+                          low.Contains("audifono") || low.Contains("airpod") || low.Contains("hyperx") ||
+                          low.Contains("steelseries") || low.Contains("logitech g") || low.Contains("razer") || low.Contains("earphone"));
+
+            string display = raw, sub = "";
+            int lp = raw.IndexOf('('), rp = raw.LastIndexOf(')');
+            if (lp > 0 && rp > lp + 1)
+            {
+                string prefix = raw.Substring(0, lp).Trim();
+                string inner = raw.Substring(lp + 1, rp - lp - 1).Trim();
+                string pLow = prefix.ToLowerInvariant();
+                string iLow = inner.ToLowerInvariant();
+                bool genericPrefix = pLow.Contains("audífono") || pLow.Contains("audifono") || pLow.Contains("auricular") ||
+                                     pLow.Contains("headset") || pLow.Contains("headphone") || pLow == "altavoces" || pLow == "speakers";
+                bool genericInner = iLow.Contains("nvidia high definition") || iLow.Contains("amd high definition") ||
+                                    iLow.Contains("realtek") || iLow == "high definition audio device";
+                if (genericPrefix && !genericInner && inner.Length > 2)
+                {
+                    display = inner.Replace("Gaming Receiver", "").Replace("USB Audio", "").Trim();
+                    if (display.Length == 0) display = inner;
+                    sub = isHead ? "Auriculares" : prefix;
+                }
+                else
+                {
+                    display = prefix;
+                    sub = inner.Replace("High Definition Audio", "HDMI/DP").Replace("Virtual Cable", "Virtual").Trim();
+                }
+            }
+            return new AudioEndpoint
+            {
+                Id = id,
+                RawName = raw,
+                DisplayName = display,
+                Subtitle = sub,
+                IsDefault = isDef,
+                IsHeadset = isHead,
+                IsVirtual = isVirt
+            };
+        }
+
+        // Cambia la salida de audio predeterminada al instante (Consola + Multimedia + Comunicaciones) sin robar foco a juegos
+        public static bool SetDefaultOutput(string deviceId)
+        {
+            if (string.IsNullOrEmpty(deviceId)) return false;
+            IPolicyConfig pc = null;
+            try
+            {
+                pc = (IPolicyConfig)new PolicyConfigClientCo();
+                if (pc == null) return false;
+                int r0 = pc.SetDefaultEndpoint(deviceId, 0); // eConsole (Juegos y apps)
+                int r1 = pc.SetDefaultEndpoint(deviceId, 1); // eMultimedia (Musica/Videos)
+                int r2 = pc.SetDefaultEndpoint(deviceId, 2); // eCommunications (Discord/Voz)
+                return r0 == 0 || r1 == 0 || r2 == 0;
+            }
+            catch { return false; }
+            finally
+            {
+                if (pc != null) Marshal.ReleaseComObject(pc);
             }
         }
     }
@@ -501,9 +705,22 @@ namespace MacDock
             catch { return false; }
         }
 
-        // Detecta si la red activa es por cable Ethernet (comun en PC de escritorio) o Wi-Fi
-        public static void GetNetworkInfo(out bool connected, out bool isEthernet, out string label)
+        static bool cachedNetConn = false, cachedNetEth = false;
+        static string cachedNetLabel = "Desconectado";
+        static DateTime netCachedAt = DateTime.MinValue;
+
+        public static void InvalidateNetworkCache() { netCachedAt = DateTime.MinValue; }
+
+        // Detecta si la red activa es por cable Ethernet (comun en PC de escritorio) o Wi-Fi (con cache para 0 CPU en hover)
+        public static void GetNetworkInfo(out bool connected, out bool isEthernet, out string label, bool forceRefresh = false)
         {
+            if (!forceRefresh && (DateTime.Now - netCachedAt).TotalSeconds < 15)
+            {
+                connected = cachedNetConn;
+                isEthernet = cachedNetEth;
+                label = cachedNetLabel;
+                return;
+            }
             connected = false; isEthernet = false; label = "Desconectado";
             try
             {
@@ -517,7 +734,7 @@ namespace MacDock
                     {
                         isEthernet = false;
                         label = "Wi-Fi conectado";
-                        return;
+                        break;
                     }
                     if (ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Ethernet ||
                         ni.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.GigabitEthernet ||
@@ -529,6 +746,10 @@ namespace MacDock
                 }
             }
             catch { }
+            cachedNetConn = connected;
+            cachedNetEth = isEthernet;
+            cachedNetLabel = label;
+            netCachedAt = DateTime.Now;
         }
     }
 

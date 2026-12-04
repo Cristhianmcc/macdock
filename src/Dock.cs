@@ -20,6 +20,14 @@ namespace MacDock
     {
         public Kind Kind; public string Name = ""; public string Lnk; public string Target = ""; public string Args = "";
         public Bitmap Icon; public bool Pinned; public bool IsExplorer;
+        // Copias pre-escaladas del icono (tamano normal y tamano lupa) para no reescalar 256px en cada frame
+        public Bitmap ScaledSrc, Small, Large;
+        public void DisposeScaled()
+        {
+            if (Small != null) { Small.Dispose(); Small = null; }
+            if (Large != null) { Large.Dispose(); Large = null; }
+            ScaledSrc = null;
+        }
         public List<IntPtr> Windows = new List<IntPtr>();
         public DateTime LaunchAt = DateTime.MinValue;
         public int Badge;
@@ -31,9 +39,69 @@ namespace MacDock
     {
         public static string DataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MacDock");
 
+        static string lastLogMsg; static DateTime lastLogAt = DateTime.MinValue; static int logRepeats;
+        static readonly object logLock = new object();
         public static void Log(object o)
         {
-            try { Directory.CreateDirectory(DataDir); File.AppendAllText(Path.Combine(DataDir, "error.log"), DateTime.Now + "  " + o + "\r\n\r\n"); } catch { }
+            lock (logLock)
+            try
+            {
+                string msg = Convert.ToString(o);
+                // No repetir el mismo error en bucle (ej. un error que ocurre en cada tick): maximo 1 vez cada 60 s
+                if (msg == lastLogMsg && (DateTime.Now - lastLogAt).TotalSeconds < 60) { logRepeats++; return; }
+                Directory.CreateDirectory(DataDir);
+                string f = Path.Combine(DataDir, "error.log");
+                // Rotacion: el log nunca pasa de ~1 MB (se conserva el anterior como error.old.log)
+                var fi = new FileInfo(f);
+                if (fi.Exists && fi.Length > 1024 * 1024)
+                {
+                    string old = Path.Combine(DataDir, "error.old.log");
+                    try { if (File.Exists(old)) File.Delete(old); File.Move(f, old); } catch { }
+                }
+                string rep = logRepeats > 0 ? "  (el error anterior se repitio " + logRepeats + " veces)\r\n" : "";
+                File.AppendAllText(f, rep + DateTime.Now + "  " + msg + "\r\n\r\n");
+                lastLogMsg = msg; lastLogAt = DateTime.Now; logRepeats = 0;
+            }
+            catch { }
+        }
+
+        public static string TaskbarStateFile { get { return Path.Combine(DataDir, "taskbar-state.txt"); } }
+
+        // Guardian minimo (0% CPU: solo espera a que termine el proceso del dock). Si MacDock se cierra a la fuerza o se cae,
+        // vuelve a mostrar la barra de tareas de Windows y restaura su ocultar-automatico original.
+        static void RunWatchdog(int pid)
+        {
+            try { System.Diagnostics.Process.GetCurrentProcess().PriorityClass = System.Diagnostics.ProcessPriorityClass.Idle; } catch { }
+            try { N.SetProcessWorkingSetSize(N.GetCurrentProcess(), new IntPtr(-1), new IntPtr(-1)); } catch { }
+            try { using (var p = System.Diagnostics.Process.GetProcessById(pid)) p.WaitForExit(); } catch { }
+            Thread.Sleep(400);
+            if (N.FindWindow(null, "MacDockWindow") != IntPtr.Zero) return; // se reinicio: el nuevo dock se encarga
+            RestoreTaskbarStandalone();
+        }
+
+        public static void RestoreTaskbarStandalone()
+        {
+            try
+            {
+                IntPtr main = N.FindWindow("Shell_TrayWnd", null);
+                if (main == IntPtr.Zero) return;
+                string st = null;
+                try { if (File.Exists(TaskbarStateFile)) st = File.ReadAllText(TaskbarStateFile).Trim(); } catch { }
+                if (st == "0")
+                {
+                    var abd = new N.APPBARDATA(); abd.cbSize = Marshal.SizeOf(typeof(N.APPBARDATA)); abd.hWnd = main;
+                    int state = (int)N.SHAppBarMessage(4, ref abd);
+                    abd.lParam = new IntPtr(state & ~1); N.SHAppBarMessage(10, ref abd);
+                }
+                var trays = new List<IntPtr> { main };
+                N.EnumWindows((h, l) => { if (N.ClassOf(h) == "Shell_SecondaryTrayWnd") trays.Add(h); return true; }, IntPtr.Zero);
+                foreach (var t in trays)
+                {
+                    if ((N.GetWindowLong(t, -20) & 0x80000) != 0) N.SetLayeredWindowAttributes(t, 0, 255, 2);
+                    N.ShowWindow(t, 5);
+                }
+            }
+            catch { }
         }
 
         [STAThread]
@@ -46,6 +114,12 @@ namespace MacDock
                 else if (args[0] == "--finder") System.Diagnostics.Process.Start("explorer.exe");
                 return;
             }
+            if (args.Length > 1 && args[0] == "--watchdog")
+            {
+                int wpid; if (int.TryParse(args[1], out wpid)) RunWatchdog(wpid);
+                return;
+            }
+            if (args.Length > 0 && args[0] == "--restore-taskbar") { RestoreTaskbarStandalone(); return; }
             if (args.Length > 0 && args[0] == "--exit")
             {
                 IntPtr h = N.FindWindow(null, "MacDockWindow");
@@ -53,8 +127,9 @@ namespace MacDock
                 return;
             }
             string exeName = Path.GetFileNameWithoutExtension(Application.ExecutablePath).ToLowerInvariant();
-            bool uninstall = (args.Length > 0 && args[0] == "--uninstall") || exeName.Contains("desinstal") || exeName.Contains("uninstall");
-            bool install = !uninstall && ((args.Length > 0 && args[0] == "--install") || exeName.Contains("instal") || exeName.Contains("setup"));
+            // Solo por argumento o por el nombre exacto con que se distribuye (renombrar MacDock.exe ya no lo convierte en instalador)
+            bool uninstall = (args.Length > 0 && args[0] == "--uninstall") || exeName.StartsWith("desinstalar") || exeName.StartsWith("uninstall");
+            bool install = !uninstall && ((args.Length > 0 && args[0] == "--install") || exeName.StartsWith("instalar") || exeName.StartsWith("install") || exeName == "setup");
             if (uninstall || install)
             {
                 try { N.SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
@@ -92,6 +167,7 @@ namespace MacDock
         public bool DynWall = false;
         public bool UseFinder = true;
         public bool SpotlightKey = true;
+        public bool MacStartMenu = true;
         public bool QuickLookExplorer = true;
         public bool MacButtons = true;
         public bool DesktopMenu = true;
@@ -99,6 +175,8 @@ namespace MacDock
         public bool MultiMonitor = true;
         public int DeviceMode = 0; // 0 = Auto, 1 = PC de Escritorio, 2 = Laptop
         public bool GamingMode = true;
+        public bool PeripheralBattery = true;
+        public bool AutoHideInMeetings = true;
         public TimeSpan LightFrom = new TimeSpan(7, 0, 0);
         public TimeSpan DarkFrom = new TimeSpan(18, 30, 0);
         public bool HideTaskbar = true;
@@ -128,6 +206,7 @@ namespace MacDock
                 else if (k == "dynwall") DynWall = v == "1";
                 else if (k == "usefinder") UseFinder = v == "1";
                 else if (k == "spotlight") SpotlightKey = v == "1";
+                else if (k == "macstartmenu") MacStartMenu = v == "1";
                 else if (k == "quicklookexplorer") QuickLookExplorer = v == "1";
                 else if (k == "macbuttons") MacButtons = v == "1";
                 else if (k == "desktopmenu") DesktopMenu = v == "1";
@@ -135,6 +214,8 @@ namespace MacDock
                 else if (k == "multimonitor") MultiMonitor = v == "1";
                 else if (k == "devicemode" && int.TryParse(v, out i)) DeviceMode = Math.Max(0, Math.Min(2, i));
                 else if (k == "gamingmode") GamingMode = v == "1";
+                else if (k == "peripheralbattery") PeripheralBattery = v == "1";
+                else if (k == "autohideinmeetings") AutoHideInMeetings = v == "1";
                 else if (k == "lightfrom") { TimeSpan t; if (TimeSpan.TryParse(v, out t)) LightFrom = t; }
                 else if (k == "darkfrom") { TimeSpan t; if (TimeSpan.TryParse(v, out t)) DarkFrom = t; }
             }
@@ -164,6 +245,7 @@ namespace MacDock
                     "DynWall=" + (DynWall ? 1 : 0) + "\r\n" +
                     "UseFinder=" + (UseFinder ? 1 : 0) + "\r\n" +
                     "Spotlight=" + (SpotlightKey ? 1 : 0) + "\r\n" +
+                    "MacStartMenu=" + (MacStartMenu ? 1 : 0) + "\r\n" +
                     "QuickLookExplorer=" + (QuickLookExplorer ? 1 : 0) + "\r\n" +
                     "MacButtons=" + (MacButtons ? 1 : 0) + "\r\n" +
                     "DesktopMenu=" + (DesktopMenu ? 1 : 0) + "\r\n" +
@@ -171,6 +253,8 @@ namespace MacDock
                     "MultiMonitor=" + (MultiMonitor ? 1 : 0) + "\r\n" +
                     "DeviceMode=" + DeviceMode + "\r\n" +
                     "GamingMode=" + (GamingMode ? 1 : 0) + "\r\n" +
+                    "PeripheralBattery=" + (PeripheralBattery ? 1 : 0) + "\r\n" +
+                    "AutoHideInMeetings=" + (AutoHideInMeetings ? 1 : 0) + "\r\n" +
                     "ReserveSpace=" + (ReserveSpace ? 1 : 0) + "\r\n" +
                     "HideTaskbar=" + (HideTaskbar ? 1 : 0) + "\r\n");
             }
@@ -209,6 +293,7 @@ namespace MacDock
         FileSystemWatcher watcher;
 
         Bitmap canvas;
+        Font dockLabelFont;
         int winX, winY, W, H;
         float mag = 0f, lastMx = -1;
         int hoverIdx = -1;
@@ -221,12 +306,14 @@ namespace MacDock
         DockItem pressItem; Point pressPt; bool dragging;
         Point lastCursor; float lastMag = -1; int stillFrames;
         System.Windows.Forms.Timer edge = new System.Windows.Forms.Timer();
-        bool fullApp, peeking, menuOpen; DateTime leaveSince = DateTime.MaxValue;
+        bool fullApp, gamingPaused, peeking, menuOpen, dockManualHidden;
+        DateTime leaveSince = DateTime.MaxValue, edgeSince = DateTime.MaxValue;
+        List<IntPtr> minimizedPrimaryWins = new List<IntPtr>();
         float slide = 0f, slideTarget = 0f;
         static readonly uint myPid = (uint)Process.GetCurrentProcess().Id;
         PowerLineStatus lastPower = (PowerLineStatus)(-1);
         DateTime refreshCheckAt = DateTime.MinValue;
-        bool loweredRefresh;
+        bool loweredRefresh; int savedRate;
         // Modo claro/oscuro automatico y fondo dinamico (se revisa cada 30 s; no hace nada si no toca cambiar)
         DateTime lookAt = DateTime.MinValue;
         void UpdateLook()
@@ -272,13 +359,130 @@ namespace MacDock
 
         int msgFinder = N.RegisterWindowMessage("MacDockOpenFinder"), msgSpot = N.RegisterWindowMessage("MacDockOpenSpotlight");
         FileSystemWatcher dlWatcher;
-        System.Windows.Forms.Timer inputTimer = new System.Windows.Forms.Timer { Interval = 45 };
+        System.Windows.Forms.Timer inputTimer = new System.Windows.Forms.Timer { Interval = 40 };
+        System.Windows.Forms.Timer winRefreshTimer;
         bool spaceHotKeyOn = false, deskIconsCached = true, rmbWasDown = false;
+        bool fgIsExplorer = false, fgIsMeeting = false, startupTrimDone = false;
+        int slowTickCount = 0, edgeTickCount = 0;
+        bool winWasDown = false, winComboUsed = false;
+        DateTime winDownAt = DateTime.MinValue, winRecentUntil = DateTime.MinValue;
         Point rmbDownPt;
+        DateTime allowNativeStartUntil = DateTime.MinValue, lastStartInterceptAt = DateTime.MinValue;
+        delegate void StartWinEventProc(IntPtr hook, uint ev, IntPtr hwnd, int obj, int child, uint thread, uint time);
+        [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, StartWinEventProc proc, uint pid, uint tid, uint flags);
+        [DllImport("user32.dll")] static extern bool UnhookWinEvent(IntPtr h);
+        StartWinEventProc startHookProc, trayGuardProc;
+        IntPtr startHook, trayGuardHook, cachedMainTray;
+        uint explorerTrayPid;
+
+        void InstallTaskbarGuard()
+        {
+            try
+            {
+                if (trayGuardHook != IntPtr.Zero) { UnhookWinEvent(trayGuardHook); trayGuardHook = IntPtr.Zero; }
+                if (!cfg.HideTaskbar) return;
+                IntPtr mainTray = N.FindWindow("Shell_TrayWnd", null);
+                cachedMainTray = mainTray;
+                if (mainTray == IntPtr.Zero) return;
+                uint ep; N.GetWindowThreadProcessId(mainTray, out ep);
+                if (ep == 0) return;
+                explorerTrayPid = ep;
+                if (trayGuardProc == null)
+                {
+                    trayGuardProc = (hk, ev, hwnd, obj, child, th, tm) =>
+                    {
+                        if (restored || !cfg.HideTaskbar || trayCloaked || DateTime.Now < trayUntil) return;
+                        if (obj != 0 || child != 0 || hwnd == IntPtr.Zero) return;
+                        try
+                        {
+                            string cls = N.ClassOf(hwnd);
+                            if (cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" || cls == "TaskListThumbnailWnd")
+                            {
+                                N.ShowWindow(hwnd, 0);
+                            }
+                        }
+                        catch { }
+                    };
+                }
+                // Hook liviano EXCLUSIVO al PID de explorer.exe solo para EVENT_OBJECT_SHOW (0x8002): 0% CPU, oculta la barra de Windows en <1ms si intenta reaparecer
+                trayGuardHook = SetWinEventHook(0x8002, 0x8002, IntPtr.Zero, trayGuardProc, explorerTrayPid, 0, 0);
+            }
+            catch { }
+        }
+
+        void ScheduleRunningRefresh()
+        {
+            if (restored || gamingPaused || IsDisposed) return;
+            if (winRefreshTimer == null)
+            {
+                winRefreshTimer = new System.Windows.Forms.Timer { Interval = 350 };
+                winRefreshTimer.Tick += (o, e) => { winRefreshTimer.Stop(); if (!restored && !gamingPaused) RefreshRunning(); };
+            }
+            if (!winRefreshTimer.Enabled) winRefreshTimer.Start();
+        }
+
+        void UpdateFgCache(IntPtr fg)
+        {
+            if (fg == IntPtr.Zero || fg == Handle) return;
+            string cls = N.ClassOf(fg);
+            fgIsExplorer = cls == "CabinetWClass";
+            fgIsMeeting = IsVideoCallWindow(fg, cls);
+        }
+
+        static bool IsVideoCallWindow(IntPtr h, string cls = null)
+        {
+            if (h == IntPtr.Zero) return false;
+            try
+            {
+                string title = N.TitleOf(h);
+                if (string.IsNullOrEmpty(title)) return false;
+                if (title.IndexOf("Meet -", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    title.IndexOf("Meet –", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    title.IndexOf("Google Meet", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    title.IndexOf("Zoom Meeting", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    title.IndexOf("Reunión de Zoom", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    title.IndexOf("Microsoft Teams", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    title.IndexOf("Jitsi Meet", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    title.IndexOf("Cisco Webex", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    title.IndexOf("Whereby", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            }
+            catch { }
+            return false;
+        }
+
+        void ToggleManualDockHidden()
+        {
+            dockManualHidden = !dockManualHidden;
+            if (dockManualHidden) HideDock();
+            else ShowDock();
+        }
 
         void InitMacFeatures()
         {
             if (cfg.SpotlightKey) RegisterHotKey(Handle, 7, 0x0001 | 0x4000, 0x20);   // Alt + Espacio
+            RegisterHotKey(Handle, 9, 0x0001 | 0x0004 | 0x4000, 0x44);                // Alt + Shift + D (Ocultar/Mostrar Dock - Modo Reunion)
+            Spotlight.SetPinCallback(f => PinApps(new[] { f }, pinned.Count));
+            startHookProc = (hk, ev, hwnd, obj, child, th, tm) =>
+            {
+                if (obj != 0) return;
+                UpdateFgCache(hwnd);
+                if (cfg.HideTaskbar && !trayCloaked && DateTime.Now >= trayUntil)
+                {
+                    string fcls = N.ClassOf(hwnd);
+                    if (fcls == "Shell_TrayWnd" || fcls == "Shell_SecondaryTrayWnd" || fcls == "TaskListThumbnailWnd")
+                        HideTaskbarIfShown();
+                }
+                CheckFullscreen();
+                if (!gamingPaused)
+                {
+                    CheckInterceptStartMenu(hwnd);
+                    ScheduleRunningRefresh();
+                }
+            };
+            startHook = SetWinEventHook(3, 3, IntPtr.Zero, startHookProc, 0, 0, 0);   // EVENT_SYSTEM_FOREGROUND
+            InstallTaskbarGuard();
+            UpdateFgCache(N.GetForegroundWindow());
             deskIconsCached = DesktopIcons.Visible;
             inputTimer.Tick += InputTick;
             inputTimer.Start();
@@ -287,6 +491,88 @@ namespace MacDock
             SetDesktopMenu(cfg.DesktopMenu);
             WatchDownloads();
             WatchTaskbarPins();
+        }
+
+        static bool IsOtherKeyPressed()
+        {
+            if ((GetAsyncKeyState(0x01) & 0x8000) != 0 || (GetAsyncKeyState(0x02) & 0x8000) != 0) return true;
+            int[] ranges = { 0x08, 0x09, 0x0D, 0x0D, 0x10, 0x12, 0x1B, 0x1B, 0x20, 0x2E, 0x30, 0x5A, 0x60, 0x87, 0xBA, 0xC0, 0xDB, 0xDF };
+            for (int r = 0; r < ranges.Length; r += 2)
+                for (int vk = ranges[r]; vk <= ranges[r + 1]; vk++)
+                    if ((GetAsyncKeyState(vk) & 0x8000) != 0) return true;
+            return false;
+        }
+
+        bool IsWindowsStartUncloaked()
+        {
+            string[] titles = { "Inicio", "Start", "Búsqueda", "Search" };
+            foreach (var t in titles)
+            {
+                IntPtr h = N.FindWindow("Windows.UI.Core.CoreWindow", t);
+                if (h != IntPtr.Zero && N.IsWindowVisible(h))
+                {
+                    int cloaked;
+                    if (N.DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked == 0) return true;
+                }
+            }
+            IntPtr cw = IntPtr.Zero;
+            while ((cw = FindWindowEx(IntPtr.Zero, cw, "Windows.UI.Core.CoreWindow", null)) != IntPtr.Zero)
+            {
+                if (!N.IsWindowVisible(cw)) continue;
+                int cloaked;
+                if (N.DwmGetWindowAttribute(cw, 14, out cloaked, 4) != 0 || cloaked != 0) continue;
+                uint pid; N.GetWindowThreadProcessId(cw, out pid);
+                string p = N.ProcessPath(pid);
+                if (!string.IsNullOrEmpty(p))
+                {
+                    string exe = Path.GetFileNameWithoutExtension(p).ToLowerInvariant();
+                    if (exe == "startmenuexperiencehost" || exe == "searchhost" || exe == "searchapp") return true;
+                }
+            }
+            return false;
+        }
+
+        bool IsWindowsStartOrSearch(IntPtr h)
+        {
+            if (IsWindowsStartUncloaked()) return true;
+            if (h == IntPtr.Zero || h == Handle) return false;
+            string cls = N.ClassOf(h);
+            if (cls != "Windows.UI.Core.CoreWindow" && cls != "XamlExplorerHostIslandWindow") return false;
+            uint pid; N.GetWindowThreadProcessId(h, out pid);
+            if (pid == 0 || pid == myPid) return false;
+            string path = N.ProcessPath(pid);
+            if (!string.IsNullOrEmpty(path))
+            {
+                string exe = Path.GetFileNameWithoutExtension(path).ToLowerInvariant();
+                if (exe == "startmenuexperiencehost" || exe == "searchhost" || exe == "searchapp") return true;
+            }
+            string title = N.TitleOf(h);
+            return title == "Inicio" || title == "Start" || title == "Búsqueda" || title == "Search";
+        }
+
+        void CheckInterceptStartMenu(IntPtr fg)
+        {
+            try
+            {
+                if (!cfg.MacStartMenu || (fullApp && cfg.GamingMode) || DateTime.Now <= allowNativeStartUntil) return;
+                if (!IsWindowsStartOrSearch(fg)) return;
+                // Enviar Escape real para cerrar el menu XAML de Windows 11
+                N.PressKeys(0x1B);
+                if ((DateTime.Now - lastStartInterceptAt).TotalMilliseconds < 320)
+                {
+                    if (Spotlight.Current != null && !Spotlight.Current.IsDisposed) Spotlight.Current.ForceForeground();
+                    return;
+                }
+                lastStartInterceptAt = DateTime.Now;
+                var delay = new System.Windows.Forms.Timer { Interval = 25 };
+                delay.Tick += (s2, a2) =>
+                {
+                    delay.Stop(); delay.Dispose();
+                    Spotlight.OpenFromWinKey(light, s, cfg.MultiMonitor ? Screen.FromPoint(Cursor.Position) : Screen.PrimaryScreen);
+                };
+                delay.Start();
+            }
+            catch { }
         }
 
         global::MacDock.MacButtons macBtns;
@@ -320,8 +606,9 @@ namespace MacDock
         {
             if (!cfg.QuickLookExplorer) return false;
             if (QuickLook.IsOpenAndFocused()) return true;
+            if (!fgIsExplorer) return false; // Cacheado desde EVENT_SYSTEM_FOREGROUND (evita GetForegroundWindow/GetClassName en cada tick)
             IntPtr fg = N.GetForegroundWindow();
-            if (fg == IntPtr.Zero || N.ClassOf(fg) != "CabinetWClass") return false;
+            if (fg == IntPtr.Zero) return false;
             uint pid; uint tid = N.GetWindowThreadProcessId(fg, out pid);
             var gi = new GUITHREADINFO { cbSize = Marshal.SizeOf(typeof(GUITHREADINFO)) };
             if (!GetGUIThreadInfo(tid, ref gi) || gi.hwndCaret != IntPtr.Zero) return false;
@@ -336,9 +623,41 @@ namespace MacDock
                 if (fullApp && cfg.GamingMode)
                 {
                     if (spaceHotKeyOn) { UnregisterHotKey(Handle, 8); spaceHotKeyOn = false; }
-                    rmbWasDown = false;
+                    rmbWasDown = false; winWasDown = false;
                     return;
                 }
+                bool fastPollNeeded = false;
+                if (cfg.MacStartMenu && DateTime.Now > allowNativeStartUntil)
+                {
+                    bool winDown = ((GetAsyncKeyState(0x5B) & 0x8000) != 0) || ((GetAsyncKeyState(0x5C) & 0x8000) != 0);
+                    if (winDown || winWasDown || DateTime.Now <= winRecentUntil) fastPollNeeded = true;
+                    if (winDown && !winWasDown)
+                    {
+                        winWasDown = true;
+                        winComboUsed = IsOtherKeyPressed();
+                        winDownAt = DateTime.Now;
+                        winRecentUntil = DateTime.Now.AddMilliseconds(700);
+                        N.keybd_event(0xFF, 0, 2, IntPtr.Zero); // Desarma SC_TASKLIST en win32k sin afectar Win+Tecla
+                    }
+                    else if (winDown && winWasDown)
+                    {
+                        if (!winComboUsed && IsOtherKeyPressed()) winComboUsed = true;
+                        winRecentUntil = DateTime.Now.AddMilliseconds(700);
+                    }
+                    else if (!winDown && winWasDown)
+                    {
+                        winWasDown = false;
+                        winRecentUntil = DateTime.Now.AddMilliseconds(700);
+                        if (!winComboUsed && (DateTime.Now - winDownAt).TotalMilliseconds < 1200)
+                        {
+                            lastStartInterceptAt = DateTime.Now;
+                            Spotlight.OpenFromWinKey(light, s, cfg.MultiMonitor ? Screen.FromPoint(Cursor.Position) : Screen.PrimaryScreen);
+                        }
+                    }
+                    if (DateTime.Now <= winRecentUntil)
+                        CheckInterceptStartMenu(N.GetForegroundWindow());
+                }
+                else winWasDown = false;
                 bool wantSpace = ShouldInterceptExplorerSpace();
                 if (wantSpace && !spaceHotKeyOn) { if (RegisterHotKey(Handle, 8, 0x4000, 0x20)) spaceHotKeyOn = true; }
                 else if (!wantSpace && spaceHotKeyOn) { UnregisterHotKey(Handle, 8); spaceHotKeyOn = false; }
@@ -346,6 +665,7 @@ namespace MacDock
                 if (cfg.DesktopMenu && !deskIconsCached && !menuOpen && DateTime.Now > nativeUntil)
                 {
                     bool rmb = (GetAsyncKeyState(0x02) & 0x8000) != 0;
+                    if (rmb || rmbWasDown) fastPollNeeded = true;
                     if (rmb && !rmbWasDown) { rmbWasDown = true; rmbDownPt = Cursor.Position; }
                     else if (!rmb && rmbWasDown)
                     {
@@ -357,6 +677,10 @@ namespace MacDock
                     }
                 }
                 else rmbWasDown = false;
+
+                // 40ms en reposo (-63% wakeups), 15ms solo mientras se presiona tecla Win o clic derecho
+                int wantMs = fastPollNeeded ? 15 : 40;
+                if (inputTimer.Interval != wantMs) inputTimer.Interval = wantMs;
             }
             catch { }
         }
@@ -405,11 +729,16 @@ namespace MacDock
         void StopMacFeatures()
         {
             try { inputTimer.Stop(); } catch { }
+            try { if (winRefreshTimer != null) { winRefreshTimer.Stop(); winRefreshTimer.Dispose(); winRefreshTimer = null; } } catch { }
+            try { if (startHook != IntPtr.Zero) { UnhookWinEvent(startHook); startHook = IntPtr.Zero; } } catch { }
+            try { if (trayGuardHook != IntPtr.Zero) { UnhookWinEvent(trayGuardHook); trayGuardHook = IntPtr.Zero; } } catch { }
             try { UnregisterHotKey(Handle, 7); } catch { }
+            try { UnregisterHotKey(Handle, 9); } catch { }
             try { if (spaceHotKeyOn) UnregisterHotKey(Handle, 8); spaceHotKeyOn = false; } catch { }
             try { if (dlWatcher != null) dlWatcher.Dispose(); } catch { }
             try { SetMacButtons(false); } catch { }
             try { ClosePreview(); } catch { }
+            try { if (dockLabelFont != null) { dockLabelFont.Dispose(); dockLabelFont = null; } } catch { }
         }
 
         void QuickLookExplorer(IntPtr explorerWnd)
@@ -429,7 +758,6 @@ namespace MacDock
                     }
                     catch { }
                 }
-                Marshal.ReleaseComObject(sh);
             }
             catch (Exception ex) { Program.Log(ex); }
         }
@@ -498,11 +826,23 @@ namespace MacDock
                 var order = pinned.Select(p => Path.GetFileName(p.Lnk)).ToList();
                 foreach (var f in files)
                 {
+                    string dst;
+                    if (f.StartsWith("shell:AppsFolder", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string appName = f.Substring(f.LastIndexOf('\\') + 1);
+                        string cleanName = string.Join("_", appName.Split(Path.GetInvalidFileNameChars()));
+                        dst = Path.Combine(appsDir, cleanName + ".lnk");
+                        Shell.CreateLnkArgs(dst, Path.Combine(Environment.SystemDirectory, "explorer.exe"), f);
+                        order.Remove(Path.GetFileName(dst));
+                        order.Insert(Math.Min(at, order.Count), Path.GetFileName(dst));
+                        at++;
+                        continue;
+                    }
                     string ext = Path.GetExtension(f).ToLowerInvariant();
                     string name = Path.GetFileNameWithoutExtension(f);
                     if (ext == ".exe") { try { var vi = FileVersionInfo.GetVersionInfo(f); if (!string.IsNullOrEmpty(vi.FileDescription) && vi.FileDescription.Length < 40) name = vi.FileDescription; } catch { } }
                     name = string.Join("_", name.Split(Path.GetInvalidFileNameChars()));
-                    string dst = Path.Combine(appsDir, name + (ext == ".exe" ? ".lnk" : ext == ".lnk" ? ".lnk" : ext));
+                    dst = Path.Combine(appsDir, name + (ext == ".exe" ? ".lnk" : ext == ".lnk" ? ".lnk" : ext));
                     if (File.Exists(dst)) { order.Remove(Path.GetFileName(dst)); }
                     else if (ext == ".exe") Shell.CreateLnk(dst, f);
                     else File.Copy(f, dst, true);
@@ -604,7 +944,7 @@ namespace MacDock
                 {
                     switch (it.Kind)
                     {
-                        case Kind.Trash: FileOps.Recycle(Handle, files); trashFull = N.RecycleBinFull(); trashItem.Icon = TrashIcon() ?? trashItem.Icon; Render(); break;
+                        case Kind.Trash: FileOps.Recycle(Handle, files); SetTrashFull(N.RecycleBinFull(), true); break;
                         case Kind.Downloads:
                         case Kind.Stack: FileOps.Drop(Handle, files, it.Target, mods); break;
                         case Kind.App:
@@ -670,10 +1010,17 @@ namespace MacDock
                 try
                 {
                     string docker = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Docker\Docker\resources\bin\docker.exe");
-                    if (File.Exists(docker)) RunHidden(docker, "desktop stop", 40000);
-                    foreach (var n in new[] { "Docker Desktop", "com.docker.backend", "com.docker.build" })
-                        foreach (var p in Process.GetProcessesByName(n)) { try { p.Kill(); } catch { } }
-                    RunHidden(Path.Combine(Environment.SystemDirectory, "wsl.exe"), "--shutdown", 30000);
+                    if (File.Exists(docker))
+                    {
+                        var pd = Process.Start(new ProcessStartInfo(docker, "desktop stop") { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Minimized });
+                        if (pd != null) pd.WaitForExit(35000);
+                    }
+                    string wsl = Path.Combine(Environment.SystemDirectory, "wsl.exe");
+                    if (File.Exists(wsl))
+                    {
+                        var pw = Process.Start(new ProcessStartInfo(wsl, "--shutdown") { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Minimized });
+                        if (pw != null) pw.WaitForExit(25000);
+                    }
                     BeginInvoke(new Action(() => MessageBox.Show("Listo: Docker y WSL estan apagados. La RAM y la bateria que usaban ya quedaron libres.", "MacDock", MessageBoxButtons.OK, MessageBoxIcon.Information)));
                 }
                 catch (Exception ex) { Program.Log(ex); }
@@ -681,33 +1028,300 @@ namespace MacDock
             th.IsBackground = true; th.Start();
         }
 
-        static void RunHidden(string exe, string args, int waitMs)
+        // Bandeja del sistema: abre los iconos en segundo plano justo debajo de la barra superior (cero parpadeo abajo y sin mostrar la barra de Windows).
+        DateTime trayUntil = DateTime.MinValue;
+        IntPtr trayOverflowHwnd = IntPtr.Zero;
+        IntPtr cloakedTrayHwnd = IntPtr.Zero;
+        IntPtr trayEventHook = IntPtr.Zero;
+        StartWinEventProc trayEventProc;
+        int savedTrayExStyle = 0;
+        bool trayCloaked = false, trayOverflowSeen = false, trayOverflowClipped = false, trayFallbackSent = false;
+        Point trayAnchorPt;
+        Rectangle trayScreenRect;
+        DateTime trayWatchStart = DateTime.MinValue, traySeenAt = DateTime.MinValue;
+        System.Windows.Forms.Timer trayWatchTimer;
+
+        static IntPtr FindTrayOverflow()
         {
+            IntPtr h = N.FindWindow("TopLevelWindowForOverflowXamlIsland", null);
+            if (h != IntPtr.Zero) return h;
+            return N.FindWindow("NotifyIconOverflowWindow", null);
+        }
+
+        static bool IsOverflowVisible(IntPtr h)
+        {
+            if (h == IntPtr.Zero || !N.IsWindowVisible(h)) return false;
+            int cloaked;
+            if (N.DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked != 0) return false;
+            N.RECT rc;
+            if (!N.GetWindowRect(h, out rc)) return false;
+            return (rc.right - rc.left) > 20 && (rc.bottom - rc.top) > 20;
+        }
+
+        void ClipOverflow(IntPtr ov, bool hide)
+        {
+            if (ov == IntPtr.Zero) return;
             try
             {
-                var p = Process.Start(new ProcessStartInfo(exe, args) { CreateNoWindow = true, UseShellExecute = false, WindowStyle = ProcessWindowStyle.Hidden });
-                if (p != null) p.WaitForExit(waitMs);
+                if (hide)
+                {
+                    IntPtr rgn = N.CreateRectRgn(0, 0, 0, 0);
+                    if (rgn != IntPtr.Zero)
+                    {
+                        if (N.SetWindowRgn(ov, rgn, false) == 0) N.DeleteObject(rgn);
+                        else trayOverflowClipped = true;
+                    }
+                }
+                else if (trayOverflowClipped)
+                {
+                    N.SetWindowRgn(ov, IntPtr.Zero, true);
+                    trayOverflowClipped = false;
+                }
             }
             catch { }
         }
 
-        // Bandeja del sistema: muestra un momento la barra de Windows y abre los iconos ocultos (Win+B, Enter).
-        DateTime trayUntil = DateTime.MinValue;
-        void ShowTray()
+        void CloakTaskbar(IntPtr tray)
+        {
+            if (tray == IntPtr.Zero) return;
+            if (!trayCloaked)
+            {
+                savedTrayExStyle = N.GetWindowLong(tray, -20);
+                N.SetWindowLong(tray, -20, savedTrayExStyle | 0x80000); // WS_EX_LAYERED
+                cloakedTrayHwnd = tray;
+                trayCloaked = true;
+            }
+            N.SetLayeredWindowAttributes(tray, 0, 0, 2); // LWA_ALPHA = 0 (100% invisible)
+            foreach (var t in Trays()) if (t != tray && N.IsWindowVisible(t)) N.ShowWindow(t, 0);
+        }
+
+        void UnhookTrayEvent()
+        {
+            if (trayEventHook != IntPtr.Zero)
+            {
+                try { UnhookWinEvent(trayEventHook); } catch { }
+                trayEventHook = IntPtr.Zero;
+            }
+        }
+
+        void UncloakTaskbar(bool keepVisibleForRestore)
+        {
+            if (trayWatchTimer != null) trayWatchTimer.Stop();
+            UnhookTrayEvent();
+            if (trayOverflowClipped)
+            {
+                IntPtr ov = trayOverflowHwnd != IntPtr.Zero ? trayOverflowHwnd : FindTrayOverflow();
+                ClipOverflow(ov, false);
+            }
+            trayOverflowHwnd = IntPtr.Zero;
+            trayOverflowSeen = false;
+            if (trayCloaked && cloakedTrayHwnd != IntPtr.Zero)
+            {
+                try
+                {
+                    if (!keepVisibleForRestore) N.ShowWindow(cloakedTrayHwnd, 0); // ocultar ANTES de restaurar opacidad (cero parpadeo)
+                    N.SetLayeredWindowAttributes(cloakedTrayHwnd, 0, 255, 2);
+                    N.SetWindowLong(cloakedTrayHwnd, -20, savedTrayExStyle);
+                }
+                catch { }
+                trayCloaked = false;
+                cloakedTrayHwnd = IntPtr.Zero;
+            }
+            if (!keepVisibleForRestore) trayUntil = DateTime.MinValue;
+        }
+
+        static bool TryInvokeChevronUia(IntPtr tray)
         {
             try
             {
-                trayUntil = DateTime.Now.AddSeconds(10);
+                var root = System.Windows.Automation.AutomationElement.FromHandle(tray);
+                if (root == null) return false;
+                var cond = new System.Windows.Automation.PropertyCondition(
+                    System.Windows.Automation.AutomationElement.ControlTypeProperty,
+                    System.Windows.Automation.ControlType.Button);
+                var btns = root.FindAll(System.Windows.Automation.TreeScope.Descendants, cond);
+                if (btns == null) return false;
+                foreach (System.Windows.Automation.AutomationElement btn in btns)
+                {
+                    string cls = "", aid = "", name = "";
+                    try { cls = btn.Current.ClassName ?? ""; } catch { }
+                    try { aid = btn.Current.AutomationId ?? ""; } catch { }
+                    try { name = btn.Current.Name ?? ""; } catch { }
+                    string low = (cls + " " + aid + " " + name).ToLowerInvariant();
+                    if (cls.IndexOf("Chevron", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        low.Contains("iconos ocultos") || low.Contains("hidden icons") ||
+                        low.Contains("desbordamiento") || low.Contains("overflow") || low.Contains("chevron"))
+                    {
+                        object pat;
+                        if (btn.TryGetCurrentPattern(System.Windows.Automation.InvokePattern.Pattern, out pat) && pat != null)
+                        {
+                            ((System.Windows.Automation.InvokePattern)pat).Invoke();
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        bool PositionOverflowAtTop(IntPtr ov, Point anchor, Rectangle scr)
+        {
+            N.RECT rc, ext;
+            if (!N.GetWindowRect(ov, out rc)) return false;
+            int w = rc.right - rc.left, h = rc.bottom - rc.top;
+            if (w < 20 || h < 20) return false;
+            int dT = 0;
+            if (DwmGetWindowAttribute(ov, 9, out ext, 16) == 0 && ext.top >= rc.top && (ext.top - rc.top) < 32)
+                dT = ext.top - rc.top;
+            int x = Math.Max(scr.Left + 8, Math.Min(scr.Right - w - 8, anchor.X - w / 2));
+            int y = Math.Max(scr.Top + 2, anchor.Y - dT);
+            if (Math.Abs(rc.left - x) > 2 || Math.Abs(rc.top - y) > 2)
+                N.SetWindowPos(ov, new IntPtr(-1), x, y, 0, 0, 0x0001 | 0x0010); // SWP_NOSIZE | SWP_NOACTIVATE
+            return true;
+        }
+
+        void OnTrayWinEvent(IntPtr hk, uint ev, IntPtr hwnd, int obj, int child, uint th, uint tm)
+        {
+            if (obj != 0 || hwnd == IntPtr.Zero || !trayCloaked) return;
+            try
+            {
+                string cls = N.ClassOf(hwnd);
+                if (cls != "TopLevelWindowForOverflowXamlIsland" && cls != "NotifyIconOverflowWindow") return;
+                trayOverflowHwnd = hwnd;
+                if (ev == 0x8003 || ev == 0x8001) { UncloakTaskbar(false); return; } // HIDE / DESTROY
+                if (!trayOverflowSeen)
+                {
+                    // Ocultar con region 0x0 en el mismo microsegundo en que se crea/muestra y moverlo arriba ANTES de pintarlo
+                    ClipOverflow(hwnd, true);
+                    if (IsOverflowVisible(hwnd))
+                    {
+                        trayOverflowSeen = true;
+                        traySeenAt = DateTime.Now;
+                        PositionOverflowAtTop(hwnd, trayAnchorPt, trayScreenRect);
+                    }
+                }
+                else
+                {
+                    PositionOverflowAtTop(hwnd, trayAnchorPt, trayScreenRect);
+                }
+            }
+            catch { }
+        }
+
+        void ShowTray(Point anchor, Rectangle scr)
+        {
+            try
+            {
+                IntPtr existing = FindTrayOverflow();
+                if (IsOverflowVisible(existing))
+                {
+                    N.PressKeys(0x1B); // Escape cierra limpiamente el popup de Windows
+                    UncloakTaskbar(false);
+                    return;
+                }
+
                 IntPtr tray = N.FindWindow("Shell_TrayWnd", null);
                 if (tray == IntPtr.Zero) return;
-                N.ShowWindow(tray, 5);
-                N.SetForegroundWindow(tray);
-                N.PressKeys(0x5B, 0x42);
-                var t = new System.Windows.Forms.Timer { Interval = 350 };
-                t.Tick += (o, e) => { t.Stop(); t.Dispose(); N.PressKeys(0x0D); };
-                t.Start();
+
+                trayAnchorPt = anchor;
+                trayScreenRect = scr;
+                trayOverflowSeen = false;
+                trayFallbackSent = false;
+                trayOverflowHwnd = existing;
+                trayWatchStart = DateTime.Now;
+                traySeenAt = DateTime.MinValue;
+                trayUntil = DateTime.Now.AddSeconds(15);
+
+                // 1) Si el popup ya existe en memoria (99% de las veces), recortarlo a 0x0 ANTES de abrirlo para cero parpadeo abajo
+                if (existing != IntPtr.Zero)
+                    ClipOverflow(existing, true);
+
+                // 2) Hook instantaneo (0 ms) para interceptar CREATE/SHOW/LOCATIONCHANGE del popup antes del primer frame
+                UnhookTrayEvent();
+                if (trayEventProc == null) trayEventProc = OnTrayWinEvent;
+                trayEventHook = SetWinEventHook(0x8000, 0x800B, IntPtr.Zero, trayEventProc, 0, 0, 0);
+
+                // 3) Mantener la barra de Windows 100% invisible (alpha=0) mientras Explorer abre el popup de iconos
+                CloakTaskbar(tray);
+                N.ShowWindow(tray, 4); // SW_SHOWNOACTIVATE (invisible porque alpha=0)
+
+                // 4) Invocar el boton chevron directamente via UIAutomation (sin teclas ni robo de foco)
+                IntPtr trayCopy = tray;
+                ThreadPool.QueueUserWorkItem(_ => { TryInvokeChevronUia(trayCopy); });
+
+                if (trayWatchTimer == null)
+                {
+                    trayWatchTimer = new System.Windows.Forms.Timer { Interval = 15 };
+                    trayWatchTimer.Tick += (o, e) => TrayWatchTick();
+                }
+                trayWatchTimer.Start();
             }
-            catch (Exception ex) { Program.Log(ex); }
+            catch (Exception ex) { Program.Log(ex); UncloakTaskbar(false); }
+        }
+
+        void TrayWatchTick()
+        {
+            try
+            {
+                if (restored) { UncloakTaskbar(true); return; }
+                if (trayCloaked && cloakedTrayHwnd != IntPtr.Zero)
+                    N.SetLayeredWindowAttributes(cloakedTrayHwnd, 0, 0, 2);
+
+                IntPtr ov = trayOverflowHwnd != IntPtr.Zero ? trayOverflowHwnd : FindTrayOverflow();
+                bool vis = IsOverflowVisible(ov);
+
+                if (!trayOverflowSeen)
+                {
+                    if (vis)
+                    {
+                        trayOverflowSeen = true;
+                        trayOverflowHwnd = ov;
+                        traySeenAt = DateTime.Now;
+                        ClipOverflow(ov, true);
+                        PositionOverflowAtTop(ov, trayAnchorPt, trayScreenRect);
+                        trayUntil = DateTime.Now.AddSeconds(2);
+                        return;
+                    }
+                    double elapsed = (DateTime.Now - trayWatchStart).TotalMilliseconds;
+                    if (!trayFallbackSent && elapsed > 180)
+                    {
+                        trayFallbackSent = true;
+                        IntPtr tray = N.FindWindow("Shell_TrayWnd", null);
+                        if (tray != IntPtr.Zero)
+                        {
+                            CloakTaskbar(tray);
+                            N.ShowWindow(tray, 4);
+                            N.SetForegroundWindow(tray);
+                            N.PressKeys(0x5B, 0x42); // Win + B (con la barra totalmente invisible)
+                            var kt = new System.Windows.Forms.Timer { Interval = 130 };
+                            kt.Tick += (s2, a2) => { kt.Stop(); kt.Dispose(); if (!trayOverflowSeen && trayCloaked) N.PressKeys(0x0D); };
+                            kt.Start();
+                        }
+                    }
+                    else if (elapsed > 1600)
+                    {
+                        UncloakTaskbar(false);
+                    }
+                }
+                else
+                {
+                    if (!IsOverflowVisible(trayOverflowHwnd))
+                    {
+                        UncloakTaskbar(false);
+                        return;
+                    }
+                    trayUntil = DateTime.Now.AddSeconds(2);
+                    PositionOverflowAtTop(trayOverflowHwnd, trayAnchorPt, trayScreenRect);
+                    // Revelar el popup una vez asentado arriba (~45ms) para que JAMAS parpadee abajo
+                    if (trayOverflowClipped && (DateTime.Now - traySeenAt).TotalMilliseconds >= 45)
+                    {
+                        PositionOverflowAtTop(trayOverflowHwnd, trayAnchorPt, trayScreenRect);
+                        ClipOverflow(trayOverflowHwnd, false);
+                    }
+                }
+            }
+            catch { UncloakTaskbar(false); }
         }
 
         // Boton sol/luna: cambia claro <-> oscuro al instante. Si estaba el modo automatico, se apaga (manda tu eleccion).
@@ -740,8 +1354,17 @@ namespace MacDock
             if (on && bar == null)
             {
                 bar = new MenuBar(s, light, Screen.PrimaryScreen, false, cfg.MultiMonitor);
+                bar.ShowPeripheralBattery = cfg.PeripheralBattery;
                 bar.ToggleTheme = ToggleTheme;
                 bar.ShowTray = ShowTray;
+                bar.ToggleDockHidden = ToggleManualDockHidden;
+                bar.IsDockHidden = () => dockManualHidden;
+                bar.TogglePeripheralBattery = () =>
+                {
+                    cfg.PeripheralBattery = !cfg.PeripheralBattery;
+                    cfg.Save();
+                    if (bar != null) bar.SetShowPeripheralBattery(cfg.PeripheralBattery);
+                };
                 bar.Show();
             }
             else if (!on && bar != null)
@@ -820,13 +1443,13 @@ namespace MacDock
                 if (pw == PowerLineStatus.Offline)
                 {
                     target = rates.Contains(60) ? 60 : rates.Where(r => r >= 48).DefaultIfEmpty(rates[0]).Min();
+                    if (!loweredRefresh) savedRate = cur;
                     if (cur != target && Display.Set(dev, target)) loweredRefresh = true;
                 }
                 else
                 {
-                    target = rates.Max();
-                    if (cur != target) Display.Set(dev, target);
-                    loweredRefresh = false;
+                    // Enchufado: volver a la frecuencia que TU tenias (antes se forzaba siempre la maxima, ignorando tu eleccion)
+                    if (loweredRefresh) RestoreRefresh();
                 }
             }
             catch (Exception ex) { Program.Log(ex); }
@@ -838,7 +1461,8 @@ namespace MacDock
             {
                 string dev = Screen.PrimaryScreen.DeviceName;
                 var rates = Display.Rates(dev);
-                if (rates.Count > 0) Display.Set(dev, rates.Max());
+                int target = savedRate > 0 && rates.Contains(savedRate) ? savedRate : (rates.Count > 0 ? rates.Max() : 0);
+                if (target > 0) Display.Set(dev, target);
                 loweredRefresh = false;
             }
             catch { }
@@ -895,6 +1519,7 @@ namespace MacDock
             RefreshRunning();
             Relayout();
             SetupWatcher();
+            SetupTrashNotify();
             SystemEvents.PowerModeChanged += (o, a) => BeginInvoke(new Action(() => { lastPower = (PowerLineStatus)(-1); refreshCheckAt = DateTime.Now.AddSeconds(2); }));
             ApplyRefresh();
             if (cfg.MenuBar) SetMenuBar(true);
@@ -937,7 +1562,14 @@ namespace MacDock
             files = files.OrderBy(f => { int i = order.IndexOf(Path.GetFileName(f)); return i < 0 ? 10000 : i; })
                          .ThenBy(f => Path.GetFileName(f)).ToList();
 
-            foreach (var p in pinned) if (p.Lnk != null) iconCache.Remove(p.Lnk);
+            // Liberar los iconos anteriores (antes solo se quitaban del diccionario: fuga de memoria en cada recarga)
+            if (pinned.Count > 0) ClosePreview();
+            foreach (var p in pinned)
+            {
+                p.DisposeScaled();
+                Bitmap old;
+                if (p.Lnk != null && iconCache.TryGetValue(p.Lnk, out old)) { iconCache.Remove(p.Lnk); if (old != null) old.Dispose(); }
+            }
             pinned.Clear();
             foreach (var f in files)
             {
@@ -968,6 +1600,73 @@ namespace MacDock
         }
 
         Bitmap TrashIcon() { return Shell.GetIcon("::{645FF040-5081-101B-9F08-00AA002F954E}", IconPx); }
+
+        // ---------- papelera por notificacion (sin sondeo de discos) ----------
+        // Antes: SHQueryRecycleBin de TODOS los discos cada 3 s en el hilo de la interfaz (despertaba HDDs y se trababa con unidades de red).
+        [StructLayout(LayoutKind.Sequential)] struct SHChangeNotifyEntry { public IntPtr pidl; [MarshalAs(UnmanagedType.Bool)] public bool fRecursive; }
+        [DllImport("shell32.dll")] static extern uint SHChangeNotifyRegister(IntPtr hwnd, int fSources, int fEvents, int wMsg, int cEntries, ref SHChangeNotifyEntry e);
+        [DllImport("shell32.dll")] static extern bool SHChangeNotifyDeregister(uint id);
+        [DllImport("shell32.dll")] static extern int SHGetSpecialFolderLocation(IntPtr hwnd, int csidl, out IntPtr pidl);
+        const int WM_TRASHCHANGED = 0x0400 + 0x2B7;
+        uint rbNotifyId;
+        System.Windows.Forms.Timer rbTimer;
+        int trashChecking;
+
+        void SetupTrashNotify()
+        {
+            try
+            {
+                IntPtr pidl;
+                if (SHGetSpecialFolderLocation(IntPtr.Zero, 0x000A, out pidl) != 0 || pidl == IntPtr.Zero) return; // CSIDL_BITBUCKET
+                var e = new SHChangeNotifyEntry { pidl = pidl, fRecursive = true };
+                // SHCNRF_InterruptLevel | SHCNRF_ShellLevel, SHCNE_ALLEVENTS
+                rbNotifyId = SHChangeNotifyRegister(Handle, 0x0001 | 0x0002, 0x7FFFFFFF, WM_TRASHCHANGED, 1, ref e);
+                Marshal.FreeCoTaskMem(pidl);
+            }
+            catch (Exception ex) { Program.Log(ex); }
+        }
+
+        void OnTrashChanged()
+        {
+            // Agrupar rafagas (borrar 500 archivos genera cientos de avisos): una sola revision 400 ms despues
+            if (rbTimer == null)
+            {
+                rbTimer = new System.Windows.Forms.Timer { Interval = 400 };
+                rbTimer.Tick += (o, e) => { rbTimer.Stop(); CheckTrashAsync(); };
+            }
+            rbTimer.Stop(); rbTimer.Start();
+        }
+
+        void CheckTrashAsync()
+        {
+            if (restored || gamingPaused) return;
+            if (Interlocked.CompareExchange(ref trashChecking, 1, 0) != 0) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    bool tf = N.RecycleBinFull();
+                    if (!IsDisposed && IsHandleCreated) BeginInvoke(new Action(() => SetTrashFull(tf, false)));
+                }
+                catch { }
+                finally { Interlocked.Exchange(ref trashChecking, 0); }
+            });
+        }
+
+        void SetTrashFull(bool tf, bool force)
+        {
+            if (tf == trashFull && !force) return;
+            trashFull = tf;
+            var nb = TrashIcon();
+            if (nb != null)
+            {
+                var old = trashItem.Icon;
+                trashItem.Icon = nb;
+                trashItem.DisposeScaled();
+                if (old != null && old != nb) old.Dispose(); // antes el icono anterior nunca se liberaba
+            }
+            Render();
+        }
 
         void ImportTaskbarPins()
         {
@@ -1095,6 +1794,16 @@ namespace MacDock
                 }
                 it.Windows.Add(kv.Key);
             }
+            // Apps no fijadas que se cerraron: liberar su icono (antes quedaban en cache para siempre, ~256 KB por app)
+            foreach (var t in transient)
+            {
+                if (t.Windows.Count != 0) continue;
+                ClosePreview();
+                t.DisposeScaled();
+                Bitmap old;
+                if (iconCache.TryGetValue(t.Target, out old)) { iconCache.Remove(t.Target); if (old != null) old.Dispose(); }
+                t.Icon = null;
+            }
             transient.RemoveAll(t => t.Windows.Count == 0);
             Compose();
 
@@ -1115,8 +1824,11 @@ namespace MacDock
                 {
                     ClosePreview();
                     if (fast.Enabled) fast.Stop();
+                    if (cfg.HideTaskbar && !trayCloaked && DateTime.Now >= trayUntil && cachedMainTray != IntPtr.Zero && N.IsWindowVisible(cachedMainTray))
+                        HideTaskbarIfShown();
                     return;
                 }
+                slowTickCount++;
                 deskIconsCached = DesktopIcons.Visible;
                 HideTaskbarIfShown();
                 if (DateTime.Now >= refreshCheckAt) { refreshCheckAt = DateTime.Now.AddSeconds(5); ApplyRefresh(); }
@@ -1124,16 +1836,17 @@ namespace MacDock
                 if (DateTime.Now >= lookAt) { lookAt = DateTime.Now.AddSeconds(30); UpdateLook(); }
                 FixUnderMenuBar();
                 if (!hiddenFull && !fast.Enabled && mag > 0f && Cursor.Position != lastCursor) StartAnim();
-                RefreshRunning();
-                bool tf = N.RecycleBinFull();
-                if (tf != trashFull) { trashFull = tf; trashItem.Icon = TrashIcon() ?? trashItem.Icon; Render(); }
+                // RefreshRunning ya corre al instante por cambio de foco (SetWinEventHook); barrido de respaldo cada 3s
+                if ((slowTickCount % 3) == 0) RefreshRunning();
+                // Papelera: se actualiza por notificacion del Shell (SHChangeNotifyRegister). Respaldo cada 60 s en segundo plano.
+                if ((slowTickCount % 60) == 0) CheckTrashAsync();
                 string clk = DateTime.Now.ToString("HH:mm") + (DeviceProfile.IsDesktop ? "D" : SystemInformation.PowerStatus.BatteryLifePercent.ToString());
-                if (clk != lastClock) { lastClock = clk; if (!fast.Enabled) Render(); }
-                if (!fast.Enabled && idleSince != DateTime.MaxValue && (DateTime.Now - idleSince).TotalSeconds > 3)
+                if (clk != lastClock) { lastClock = clk; clockTileKey = null; if (!fast.Enabled) Render(); }
+                // Un unico recorte de memoria tras el arranque (libera lo usado solo al iniciar).
+                // Ya NO se recorta cada 5 min: eso forzaba fallos de pagina y un tiron al volver a pasar el mouse por el dock.
+                if (!fast.Enabled && !startupTrimDone && slowTickCount >= 25)
                 {
-                    idleSince = DateTime.MaxValue;
-                    if (canvas != null) { canvas.Dispose(); canvas = null; }
-                    GC.Collect();
+                    startupTrimDone = true;
                     N.SetProcessWorkingSetSize(N.GetCurrentProcess(), new IntPtr(-1), new IntPtr(-1));
                 }
             }
@@ -1211,7 +1924,7 @@ namespace MacDock
             H = (int)(BottomM + BarH + Ic * Math.Max(MaxMag - 1f, 0.6f) + 50 * s);
             winX = scr.Bounds.X + (scr.Bounds.Width - W) / 2;
             winY = scr.Bounds.Bottom - H;
-            if (canvas != null && (canvas.Width != W || canvas.Height != H)) { canvas.Dispose(); canvas = null; }
+            if (canvas != null && (canvas.Width != W || canvas.Height != H)) ReleaseDib();
             DoLayout(lastMx, mag);
             Render();
         }
@@ -1270,12 +1983,13 @@ namespace MacDock
         void Render()
         {
             if (W <= 0 || H <= 0 || all.Count == 0 || hiddenFull) return;
-            if (canvas == null) canvas = new Bitmap(W, H, PixelFormat.Format32bppArgb);
+            if (canvas == null && !CreateDib()) return;
             using (var g = Graphics.FromImage(canvas))
             {
                 g.Clear(Color.Transparent);
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                // Los iconos ya llegan pre-escalados (Small/Large), asi que bilineal de alta calidad basta y cuesta mucho menos
+                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
                 g.CompositingQuality = CompositingQuality.HighQuality;
@@ -1306,9 +2020,8 @@ namespace MacDock
                     float ix = it.X + (it.W - size) / 2f;
                     float iy = top + PadY + Ic - size - Bounce(it);
                     var r = new RectangleF(ix, iy, size, size);
-                    if (it.Kind == Kind.Start) DrawStart(g, r);
-                    else if (it.Kind == Kind.Clock) DrawClock(g, r);
-                    else if (it.Icon != null) g.DrawImage(it.Icon, r);
+                    Bitmap src = it.Kind == Kind.Start ? StartTile() : it.Kind == Kind.Clock ? ClockTile() : it.Icon;
+                    if (src != null) DrawIcon(g, it, src, r);
                     else DrawPlaceholder(g, r, it.Name);
                     if (it == hover) hoverTop = iy; if (it.Badge > 0) DrawBadge(g, r, it.Badge);
 
@@ -1324,7 +2037,8 @@ namespace MacDock
                 {
                     string label = hover.Name;
                     if (hover.Kind == Kind.Clock) label = DateTime.Now.ToString("dddd d 'de' MMMM, HH:mm");
-                    using (var font = new Font(UiFont.Reg, 12.5f * s, FontStyle.Regular, GraphicsUnit.Pixel))
+                    if (dockLabelFont == null) dockLabelFont = new Font(UiFont.Reg, 12.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
+                    var font = dockLabelFont;
                     {
                         var ts = g.MeasureString(label, font);
                         float lw = ts.Width + 18 * s, lh = ts.Height + 8 * s;
@@ -1347,14 +2061,27 @@ namespace MacDock
         void DrawStart(Graphics g, RectangleF r)
         {
             using (var p = Round(r, r.Width * 0.225f))
-            using (var b = new LinearGradientBrush(r, Color.FromArgb(77, 163, 255), Color.FromArgb(16, 92, 214), 90f))
-                g.FillPath(b, p);
-            float q = r.Width * 0.19f, gap = r.Width * 0.035f;
-            float ox = r.X + (r.Width - q * 2 - gap) / 2, oy = r.Y + (r.Height - q * 2 - gap) / 2;
-            using (var w = new SolidBrush(Color.FromArgb(245, 255, 255, 255)))
             {
-                g.FillRectangle(w, ox, oy, q, q); g.FillRectangle(w, ox + q + gap, oy, q, q);
-                g.FillRectangle(w, ox, oy + q + gap, q, q); g.FillRectangle(w, ox + q + gap, oy + q + gap, q, q);
+                using (var b = new LinearGradientBrush(r, Color.FromArgb(46, 52, 74), Color.FromArgb(24, 28, 42), 90f))
+                    g.FillPath(b, p);
+                using (var pen = new Pen(Color.FromArgb(75, 255, 255, 255), Math.Max(1f, s * 0.6f)))
+                    g.DrawPath(pen, p);
+            }
+            // Icono estilo Launchpad de macOS (cuadricula 3x3 de mini-iconos redondeados coloridos)
+            Color[] cols = {
+                Color.FromArgb(10, 132, 255), Color.FromArgb(48, 209, 88), Color.FromArgb(255, 159, 10),
+                Color.FromArgb(255, 55, 95),  Color.FromArgb(94, 92, 230), Color.FromArgb(100, 210, 255),
+                Color.FromArgb(255, 214, 10), Color.FromArgb(255, 69, 58), Color.FromArgb(191, 90, 242)
+            };
+            float cell = r.Width * 0.165f, gap = r.Width * 0.055f;
+            float total = cell * 3 + gap * 2;
+            float ox = r.X + (r.Width - total) / 2f, oy = r.Y + (r.Height - total) / 2f;
+            for (int i = 0; i < 9; i++)
+            {
+                float cx = ox + (i % 3) * (cell + gap), cy = oy + (i / 3) * (cell + gap);
+                using (var cp = Round(new RectangleF(cx, cy, cell, cell), cell * 0.28f))
+                using (var cb = new SolidBrush(cols[i]))
+                    g.FillPath(cb, cp);
             }
         }
 
@@ -1366,7 +2093,7 @@ namespace MacDock
                 using (var pen = new Pen(Color.FromArgb(40, 0, 0, 0), Math.Max(1f, s * 0.6f))) g.DrawPath(pen, p);
             }
             var now = DateTime.Now;
-            var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            var sf = CenterFormat;
             string[] dias = { "DOM", "LUN", "MAR", "MIÉ", "JUE", "VIE", "SÁB" };
             string day = dias[(int)now.DayOfWeek] + " " + now.Day;
             using (var f1 = new Font(UiFont.Semi, r.Width * 0.155f, FontStyle.Regular, GraphicsUnit.Pixel))
@@ -1399,36 +2126,138 @@ namespace MacDock
             }
         }
 
+        static readonly StringFormat CenterFormat = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+
         void DrawPlaceholder(Graphics g, RectangleF r, string name)
         {
             using (var p = Round(r, r.Width * 0.225f))
             using (var b = new SolidBrush(Color.FromArgb(120, 120, 128))) g.FillPath(b, p);
-            var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            var sf = CenterFormat;
             using (var f = new Font(UiFont.Semi, r.Width * 0.42f, FontStyle.Regular, GraphicsUnit.Pixel))
                 g.DrawString(name.Length > 0 ? name.Substring(0, 1).ToUpperInvariant() : "?", f, Brushes.White, r, sf);
         }
 
-        void Push()
+        // ---------- superficie de dibujo persistente ----------
+        // Antes: canvas.GetHbitmap() en cada frame creaba y copiaba un bitmap de 1-2 MB (~66 veces por segundo al pasar el mouse).
+        // Ahora: una DIB de 32 bits premultiplicada se crea una sola vez (al cambiar de tamano) y GDI+ dibuja directo sobre sus bits.
+        [StructLayout(LayoutKind.Sequential)]
+        struct BITMAPINFOHEADER { public int biSize, biWidth, biHeight; public short biPlanes, biBitCount; public int biCompression, biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant; }
+        [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER bmi, uint usage, out IntPtr bits, IntPtr hSection, uint offset);
+        IntPtr dibMemDc, dibHbmp, dibOld;
+
+        bool CreateDib()
         {
+            ReleaseDib();
+            var bi = new BITMAPINFOHEADER { biSize = Marshal.SizeOf(typeof(BITMAPINFOHEADER)), biWidth = W, biHeight = -H, biPlanes = 1, biBitCount = 32 };
             IntPtr screenDc = N.GetDC(IntPtr.Zero);
-            IntPtr memDc = N.CreateCompatibleDC(screenDc);
-            IntPtr hBmp = IntPtr.Zero, old = IntPtr.Zero;
             try
             {
-                hBmp = canvas.GetHbitmap(Color.FromArgb(0));
-                old = N.SelectObject(memDc, hBmp);
+                IntPtr bits;
+                dibHbmp = CreateDIBSection(screenDc, ref bi, 0, out bits, IntPtr.Zero, 0);
+                if (dibHbmp == IntPtr.Zero || bits == IntPtr.Zero) { dibHbmp = IntPtr.Zero; return false; }
+                dibMemDc = N.CreateCompatibleDC(screenDc);
+                dibOld = N.SelectObject(dibMemDc, dibHbmp);
+                canvas = new Bitmap(W, H, W * 4, PixelFormat.Format32bppPArgb, bits);
+                return true;
+            }
+            finally { N.ReleaseDC(IntPtr.Zero, screenDc); }
+        }
+
+        void ReleaseDib()
+        {
+            if (canvas != null) { canvas.Dispose(); canvas = null; }
+            if (dibMemDc != IntPtr.Zero) { N.SelectObject(dibMemDc, dibOld); N.DeleteDC(dibMemDc); dibMemDc = IntPtr.Zero; }
+            if (dibHbmp != IntPtr.Zero) { N.DeleteObject(dibHbmp); dibHbmp = IntPtr.Zero; }
+        }
+
+        void Push()
+        {
+            if (dibMemDc == IntPtr.Zero) return;
+            IntPtr screenDc = N.GetDC(IntPtr.Zero);
+            try
+            {
                 var size = new N.SIZE { cx = W, cy = H };
                 var src = new N.POINT();
                 var dst = new N.POINT { x = winX, y = winY + (int)SlidePx };
                 var blend = new N.BLENDFUNCTION { BlendOp = 0, BlendFlags = 0, SourceConstantAlpha = 255, AlphaFormat = 1 };
-                N.UpdateLayeredWindow(Handle, screenDc, ref dst, ref size, memDc, ref src, 0, ref blend, 2);
+                N.UpdateLayeredWindow(Handle, screenDc, ref dst, ref size, dibMemDc, ref src, 0, ref blend, 2);
             }
-            finally
+            finally { N.ReleaseDC(IntPtr.Zero, screenDc); }
+        }
+
+        // ---------- iconos pre-escalados ----------
+        int SmallPx { get { return Math.Max(8, (int)Math.Round(Ic)); } }
+        int LargePx { get { return Math.Max(SmallPx, (int)Math.Ceiling(Ic * Math.Max(1f, MaxMag))); } }
+
+        static Bitmap ScaleBitmap(Bitmap src, int px)
+        {
+            var b = new Bitmap(px, px, PixelFormat.Format32bppPArgb);
+            using (var g = Graphics.FromImage(b))
             {
-                N.ReleaseDC(IntPtr.Zero, screenDc);
-                if (hBmp != IntPtr.Zero) { N.SelectObject(memDc, old); N.DeleteObject(hBmp); }
-                N.DeleteDC(memDc);
+                g.Clear(Color.Transparent);
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.CompositingQuality = CompositingQuality.HighQuality;
+                using (var ia = new ImageAttributes())
+                {
+                    ia.SetWrapMode(WrapMode.TileFlipXY); // sin bordes grises al escalar
+                    g.DrawImage(src, new Rectangle(0, 0, px, px), 0, 0, src.Width, src.Height, GraphicsUnit.Pixel, ia);
+                }
             }
+            return b;
+        }
+
+        void DrawIcon(Graphics g, DockItem it, Bitmap src, RectangleF r)
+        {
+            int sp = SmallPx, lp = LargePx;
+            if (it.ScaledSrc != src || it.Small == null || it.Small.Width != sp || it.Large == null || it.Large.Width != lp)
+            {
+                it.DisposeScaled();
+                it.Small = ScaleBitmap(src, sp);
+                it.Large = lp == sp ? null : ScaleBitmap(src, lp);
+                it.ScaledSrc = src;
+            }
+            if (Math.Abs(r.Width - sp) < 0.6f)
+                g.DrawImage(it.Small, (int)Math.Round(r.X), (int)Math.Round(r.Y), sp, sp); // tamano exacto: copia directa
+            else
+                g.DrawImage(it.Large ?? it.Small, r);
+        }
+
+        // Inicio y Reloj se dibujan como un icono mas (una vez; el reloj solo cuando cambia la hora/bateria)
+        Bitmap startTile, clockTile; string clockTileKey;
+        Bitmap StartTile()
+        {
+            int px = LargePx;
+            if (startTile == null || startTile.Width != px)
+            {
+                if (startTile != null) startTile.Dispose();
+                startTile = new Bitmap(px, px, PixelFormat.Format32bppPArgb);
+                using (var g = Graphics.FromImage(startTile)) { PrepTile(g); DrawStart(g, new RectangleF(0, 0, px, px)); }
+            }
+            return startTile;
+        }
+
+        Bitmap ClockTile()
+        {
+            int px = LargePx;
+            string key = lastClock + "|" + px;
+            if (clockTile == null || clockTileKey != key)
+            {
+                if (clockTile != null) clockTile.Dispose();
+                clockTile = new Bitmap(px, px, PixelFormat.Format32bppPArgb);
+                using (var g = Graphics.FromImage(clockTile)) { PrepTile(g); DrawClock(g, new RectangleF(0, 0, px, px)); }
+                clockTileKey = key;
+            }
+            return clockTile;
+        }
+
+        static void PrepTile(Graphics g)
+        {
+            g.Clear(Color.Transparent);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            g.CompositingQuality = CompositingQuality.HighQuality;
         }
 
         // ---------- mouse ----------
@@ -1477,6 +2306,12 @@ namespace MacDock
 
         void Launch(DockItem it)
         {
+            if (it.IsExplorer && cfg.UseFinder && (Finder.Current == null || Finder.Current.IsDisposed))
+            {
+                Finder.OpenOrFocus(light, s);
+                return;
+            }
+            try { N.keybd_event(0x12, 0, 2, IntPtr.Zero); N.SetForegroundWindow(Handle); } catch { }
             var psi = new ProcessStartInfo(it.Lnk ?? it.Target) { UseShellExecute = true };
             if (it.Lnk == null && it.Target != "") psi.WorkingDirectory = Path.GetDirectoryName(it.Target);
             Process.Start(psi);
@@ -1488,13 +2323,16 @@ namespace MacDock
             ClosePreview();
             switch (it.Kind)
             {
-                case Kind.Start: N.PressKeys(0x5B); return;
+                case Kind.Start:
+                    if (cfg.MacStartMenu) Spotlight.Toggle(light, s, cfg.MultiMonitor ? curScreen : Screen.PrimaryScreen);
+                    else { allowNativeStartUntil = DateTime.Now.AddSeconds(5); N.PressKeys(0x5B); }
+                    return;
                 case Kind.Clock:
                     var ccAnchor = new Point(winX + (int)(it.X + it.W / 2), winY + (int)(SlidePx + BarTop - 6 * s));
                     ControlCenter.Toggle(s, light, ccAnchor, curScreen.Bounds, false, ToggleTheme);
                     return;
                 case Kind.Downloads: it.Badge = 0; Render(); ToggleStack(it); return;
-                case Kind.Stack: ToggleStack(it); return;
+                case Kind.Stack: ShowPrimaryDesktop(); return;
                 case Kind.Trash: Process.Start("explorer.exe", "shell:RecycleBinFolder"); return;
             }
             RefreshRunning();
@@ -1505,6 +2343,66 @@ namespace MacDock
             if (idx < 0) Focus(ws[0]);
             else if (ws.Count > 1) Focus(ws[(idx + 1) % ws.Count]);
             else N.ShowWindow(fg, 6);
+        }
+
+        // Muestra inmediatamente el Escritorio SOLO en el monitor principal (minimizando sus ventanas sin tocar los monitores secundarios).
+        // Si se vuelve a hacer clic con el escritorio ya limpio, restaura esas mismas ventanas en su orden original.
+        void ShowPrimaryDesktop()
+        {
+            try
+            {
+                if (stackPopup != null && !stackPopup.IsDisposed) { stackPopup.Close(); stackPopup = null; }
+                string primaryDev = Screen.PrimaryScreen.DeviceName;
+                var toMin = new List<IntPtr>();
+                IntPtr me = Handle;
+
+                N.EnumWindows((h, l) =>
+                {
+                    if (h == me || !N.IsWindowVisible(h) || N.IsIconic(h)) return true;
+                    uint wpid; N.GetWindowThreadProcessId(h, out wpid);
+                    if (wpid == myPid) return true;
+                    if (N.GetWindow(h, 4) != IntPtr.Zero) return true; // ventana hija/owned
+                    int ex = N.GetWindowLong(h, -20);
+                    if ((ex & 0x80) != 0) return true; // ToolWindow
+                    int cloaked;
+                    if (N.DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
+                    string cls = N.ClassOf(h);
+                    if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" ||
+                        cls == "Windows.UI.Core.CoreWindow" || cls == "XamlExplorerHostIslandWindow" ||
+                        cls == "TopLevelWindowForOverflowXamlIsland" || cls == "#32768" || cls == "SysShadow" || cls == "ToolTips_class32")
+                        return true;
+                    if (N.GetWindowTextLength(h) == 0 && (N.GetWindowLong(h, -16) & 0x00C00000) == 0) return true;
+                    var scr = Screen.FromHandle(h);
+                    if (scr.DeviceName != primaryDev) return true;
+                    toMin.Add(h);
+                    return true;
+                }, IntPtr.Zero);
+
+                if (toMin.Count > 0)
+                {
+                    minimizedPrimaryWins = toMin;
+                    for (int i = 0; i < toMin.Count; i++)
+                        N.ShowWindowAsync(toMin[i], 6); // SW_MINIMIZE (asincrono: nunca se traba)
+                    IntPtr desk = N.FindWindow("Progman", null);
+                    if (desk != IntPtr.Zero) N.SetForegroundWindow(desk);
+                }
+                else if (minimizedPrimaryWins.Count > 0)
+                {
+                    IntPtr topWin = IntPtr.Zero;
+                    for (int i = minimizedPrimaryWins.Count - 1; i >= 0; i--)
+                    {
+                        IntPtr h = minimizedPrimaryWins[i];
+                        if (N.IsWindowVisible(h) && N.IsIconic(h))
+                        {
+                            N.ShowWindowAsync(h, 9); // SW_RESTORE
+                            topWin = h;
+                        }
+                    }
+                    minimizedPrimaryWins.Clear();
+                    if (topWin != IntPtr.Zero) N.SetForegroundWindow(topWin);
+                }
+            }
+            catch (Exception ex) { Program.Log(ex); }
         }
 
         void ToggleStack(DockItem it)
@@ -1530,8 +2428,26 @@ namespace MacDock
 
         void Focus(IntPtr h)
         {
-            if (N.IsIconic(h)) N.ShowWindow(h, 9);
-            N.SetForegroundWindow(h);
+            try
+            {
+                if (Finder.Current != null && !Finder.Current.IsDisposed && Finder.Current.Handle == h)
+                {
+                    Finder.Current.ForceForeground();
+                    return;
+                }
+                N.keybd_event(0x12, 0, 2, IntPtr.Zero);
+                IntPtr fgWnd = N.GetForegroundWindow();
+                uint myTid = N.GetCurrentThreadId();
+                uint fgPid;
+                uint fgTid = fgWnd != IntPtr.Zero ? N.GetWindowThreadProcessId(fgWnd, out fgPid) : 0;
+                bool attached = false;
+                if (fgTid != 0 && fgTid != myTid) attached = N.AttachThreadInput(fgTid, myTid, true);
+                if (N.IsIconic(h)) N.ShowWindow(h, 9);
+                N.BringWindowToTop(h);
+                N.SetForegroundWindow(h);
+                if (attached) N.AttachThreadInput(fgTid, myTid, false);
+            }
+            catch { }
         }
 
         // ---------- context menu ----------
@@ -1590,6 +2506,14 @@ namespace MacDock
                 Add(m, "Vaciar papelera...", () => { N.SHEmptyRecycleBin(Handle, null, 0); });
                 m.Items.Add(new ToolStripSeparator());
             }
+            else if (it != null && it.Kind == Kind.Start)
+            {
+                Add(m, "Abrir Inicio y Búsqueda (estilo macOS)", () => Spotlight.Toggle(light, s, cfg.MultiMonitor ? curScreen : Screen.PrimaryScreen), true);
+                Add(m, "Abrir Menú Inicio clásico de Windows", () => { allowNativeStartUntil = DateTime.Now.AddSeconds(5); N.PressKeys(0x5B); });
+                Add(m, "Configuración de Windows", () => Process.Start("ms-settings:"));
+                Add(m, "Administrador de tareas", () => Process.Start("taskmgr.exe"));
+                m.Items.Add(new ToolStripSeparator());
+            }
             else if (it != null && it.Kind == Kind.Clock)
             {
                 Add(m, "Abrir Centro de Control (estilo macOS)", () => Activate(it), true);
@@ -1600,7 +2524,9 @@ namespace MacDock
             }
             else if (it != null && it.Kind == Kind.Stack)
             {
-                Add(m, "Ver lo que hay en el escritorio", () => ToggleStack(it), true);
+                Add(m, "Mostrar escritorio (solo monitor principal)", () => ShowPrimaryDesktop(), true);
+                Add(m, "Mostrar escritorio (todos los monitores · Win + D)", () => N.PressKeys(0x5B, 0x44));
+                Add(m, "Ver accesos del escritorio (pila)", () => ToggleStack(it));
                 Add(m, DesktopIcons.Visible ? "Ocultar iconos del escritorio" : "Mostrar iconos del escritorio", () => { DesktopIcons.Toggle(); deskIconsCached = DesktopIcons.Visible; });
                 Add(m, "Abrir en el Explorador", () => Process.Start("explorer.exe", "\"" + it.Target + "\""));
                 m.Items.Add(new ToolStripSeparator());
@@ -1639,7 +2565,12 @@ namespace MacDock
             addMode("Forzar modo Laptop (Batería y Eficiencia)", 2);
             opts.DropDownItems.Add(modeMenu);
 
-            addOpt("Modo Gaming / Render 0% CPU (pantalla completa y sin bordes)", cfg.GamingMode, () => { cfg.GamingMode = !cfg.GamingMode; cfg.Save(); });
+            addOpt("Modo Gaming / Render 0% CPU (pantalla completa y sin bordes)", cfg.GamingMode, () => { cfg.GamingMode = !cfg.GamingMode; cfg.Save(); CheckFullscreen(); });
+            addOpt("Batería de periféricos inalámbricos en la barra superior", cfg.PeripheralBattery, () =>
+            {
+                cfg.PeripheralBattery = !cfg.PeripheralBattery; cfg.Save();
+                if (bar != null) bar.SetShowPeripheralBattery(cfg.PeripheralBattery);
+            });
             opts.DropDownItems.Add(new ToolStripSeparator());
 
             addOpt("Efecto lupa", cfg.Magnify, () => { cfg.Magnify = !cfg.Magnify; cfg.Save(); Relayout(); });
@@ -1658,6 +2589,12 @@ namespace MacDock
                 if (cfg.AutoHide && cfg.ReserveSpace) { cfg.ReserveSpace = false; UnregisterAppBar(); }
                 cfg.Save();
             });
+            addOpt("Ocultar automáticamente en videollamadas (Meet, Zoom, Teams)", cfg.AutoHideInMeetings, () =>
+            {
+                cfg.AutoHideInMeetings = !cfg.AutoHideInMeetings;
+                cfg.Save();
+            });
+            addOpt("Ocultar Dock temporalmente · Modo Reunión (Alt + Shift + D)", dockManualHidden, ToggleManualDockHidden);
             if (!DeviceProfile.IsDesktop)
             {
                 addOpt("Pantalla a 60 Hz con bateria (ahorro Laptop)", cfg.AutoRefresh, () =>
@@ -1673,6 +2610,7 @@ namespace MacDock
             addOpt("Menu de Mac al hacer clic derecho en el escritorio", cfg.DesktopMenu, () => { cfg.DesktopMenu = !cfg.DesktopMenu; cfg.Save(); SetDesktopMenu(cfg.DesktopMenu); });
             addOpt("Botones de Mac en todas las ventanas", cfg.MacButtons, () => { cfg.MacButtons = !cfg.MacButtons; cfg.Save(); SetMacButtons(cfg.MacButtons); });
             addOpt("Abrir Finder en vez del Explorador", cfg.UseFinder, () => { cfg.UseFinder = !cfg.UseFinder; cfg.Save(); });
+            addOpt("Menú Inicio y búsqueda estilo macOS (tecla Windows)", cfg.MacStartMenu, () => { cfg.MacStartMenu = !cfg.MacStartMenu; cfg.Save(); });
             addOpt("Spotlight con Alt + Espacio", cfg.SpotlightKey, () =>
             {
                 cfg.SpotlightKey = !cfg.SpotlightKey; cfg.Save();
@@ -1739,16 +2677,41 @@ namespace MacDock
                 var abd = new N.APPBARDATA(); abd.cbSize = Marshal.SizeOf(typeof(N.APPBARDATA));
                 abd.hWnd = mainTray;
                 int state = (int)N.SHAppBarMessage(4, ref abd);
-                if (!haveSavedState) { savedAutoHide = (state & 1) != 0; haveSavedState = true; }
+                if (!haveSavedState)
+                {
+                    // Si quedo guardado el estado original de una sesion anterior (cierre forzado), usar ese y no el actual
+                    string st = null;
+                    try { if (File.Exists(Program.TaskbarStateFile)) st = File.ReadAllText(Program.TaskbarStateFile).Trim(); } catch { }
+                    if (st == "0" || st == "1") savedAutoHide = st == "1";
+                    else
+                    {
+                        savedAutoHide = (state & 1) != 0;
+                        try { File.WriteAllText(Program.TaskbarStateFile, savedAutoHide ? "1" : "0"); } catch { }
+                    }
+                    haveSavedState = true;
+                }
                 if ((state & 1) == 0) { abd.lParam = new IntPtr(state | 1); N.SHAppBarMessage(10, ref abd); }
             }
+            StartWatchdog();
             HideTaskbarIfShown();
             EnsureFullWorkingArea();
         }
 
+        bool watchdogStarted;
+        void StartWatchdog()
+        {
+            if (watchdogStarted) return;
+            watchdogStarted = true;
+            try
+            {
+                Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--watchdog " + myPid) { UseShellExecute = false, CreateNoWindow = true });
+            }
+            catch (Exception ex) { Program.Log(ex); }
+        }
+
         void HideTaskbarIfShown()
         {
-            if (!cfg.HideTaskbar) return;
+            if (!cfg.HideTaskbar || trayCloaked) return;
             if (DateTime.Now < trayUntil) return;
             IntPtr fg = N.GetForegroundWindow();
             string fc = fg != IntPtr.Zero ? N.ClassOf(fg) : "";
@@ -1756,6 +2719,12 @@ namespace MacDock
                 return;
             bool anyHidden = false;
             IntPtr mainTray = N.FindWindow("Shell_TrayWnd", null);
+            cachedMainTray = mainTray;
+            if (mainTray != IntPtr.Zero)
+            {
+                uint ep; N.GetWindowThreadProcessId(mainTray, out ep);
+                if (ep != 0 && ep != explorerTrayPid) InstallTaskbarGuard();
+            }
             if (mainTray != IntPtr.Zero && N.IsWindowVisible(mainTray))
             {
                 var abd = new N.APPBARDATA(); abd.cbSize = Marshal.SizeOf(typeof(N.APPBARDATA));
@@ -1771,6 +2740,8 @@ namespace MacDock
                     anyHidden = true;
                 }
             }
+            IntPtr thumb = N.FindWindow("TaskListThumbnailWnd", null);
+            if (thumb != IntPtr.Zero && N.IsWindowVisible(thumb)) N.ShowWindow(thumb, 0);
             if (anyHidden || NeedsWorkingAreaFix())
                 EnsureFullWorkingArea();
         }
@@ -1861,11 +2832,43 @@ namespace MacDock
 
         void CheckFullscreen()
         {
-            bool full = FullscreenApp.Active(Handle, cfg.MultiMonitor ? curScreen : Screen.PrimaryScreen);
+            bool anyFull = FullscreenApp.AnyActive(Handle);
             if (bar != null) bar.CheckFullscreenState();
-            if (full == fullApp) return;
-            fullApp = full;
-            if (macBtns != null) macBtns.SetPaused(full);
+            fullApp = anyFull;
+
+            bool wantGamingPause = anyFull && cfg.GamingMode;
+            if (wantGamingPause == gamingPaused) return;
+            gamingPaused = wantGamingPause;
+
+            if (gamingPaused)
+            {
+                // Suspension total para videojuegos (0% CPU, 0 wakeups/seg, 0 interferencia DWM/MPO)
+                peeking = false;
+                ClosePreview();
+                if (fast.Enabled) fast.Stop();
+                if (inputTimer.Enabled) inputTimer.Stop();
+                if (edge.Enabled) edge.Stop();
+                if (spaceHotKeyOn) { try { UnregisterHotKey(Handle, 8); } catch { } spaceHotKeyOn = false; }
+                rmbWasDown = false; winWasDown = false;
+                slide = 1f; slideTarget = 1f; mag = 0f; hoverIdx = -1;
+                if (!hiddenFull) { hiddenFull = true; N.ShowWindow(Handle, 0); }
+                if (macBtns != null) macBtns.SetPaused(true);
+                slow.Interval = 2000;
+                try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
+            }
+            else
+            {
+                try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.Normal; } catch { }
+                slow.Interval = 1000;
+                if (!restored)
+                {
+                    if (!inputTimer.Enabled) inputTimer.Start();
+                    if (!edge.Enabled) edge.Start();
+                    if (macBtns != null) macBtns.SetPaused(false);
+                    if (bar != null && cfg.PeripheralBattery) bar.RefreshPeripherals(false);
+                    CheckTrashAsync();
+                }
+            }
         }
 
         float SlidePx { get { return slide * (BottomM + BarH + 8 * s); } }
@@ -1882,12 +2885,15 @@ namespace MacDock
 
         void ShowDock()
         {
+            if (cfg.HideTaskbar && !trayCloaked && DateTime.Now >= trayUntil)
+                HideTaskbarIfShown();
             if (hiddenFull)
             {
                 hiddenFull = false; slide = 1f;
                 N.ShowWindow(Handle, 8);
-                N.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
             }
+            // Asegurar siempre que el Dock quede en el plano superior (HWND_TOPMOST) sobre cualquier ventana o barra
+            N.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
             slideTarget = 0f;
             DoLayout(lastMx, mag);
             StartAnim();
@@ -1901,7 +2907,8 @@ namespace MacDock
             string c = N.ClassOf(fg);
             if (c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd" ||
                 c == "Windows.UI.Core.CoreWindow" || c == "XamlExplorerHostIslandWindow" || c == "#32768" ||
-                c == "TopLevelWindowForOverflowXamlIsland" || c.StartsWith("WindowsForms10")) return false;
+                c == "TopLevelWindowForOverflowXamlIsland" || c == "TaskListThumbnailWnd" || c == "TaskListOverlayWnd" ||
+                c.StartsWith("WindowsForms10")) return false;
             uint pid; N.GetWindowThreadProcessId(fg, out pid);
             if (pid == myPid) return false;
             N.RECT r; N.GetWindowRect(fg, out r);
@@ -1913,19 +2920,35 @@ namespace MacDock
         // Cada 120 ms: decide si el dock se ve, se esconde, cambia de monitor o se asoma al llevar el mouse al borde inferior.
         void EdgeTick(object sender, EventArgs e)
         {
-            if (restored || all.Count == 0) return;
+            if (restored || gamingPaused || all.Count == 0) return;
             if (menuOpen || dragging || stackPopup != null) return;
             if (previewPopup != null && !previewPopup.IsDisposed)
             {
                 if (previewPopup.IsMouseInsideOrBridge(Cursor.Position)) return;
                 if (hoverIdx < 0) ClosePreview();
             }
+            if (dockManualHidden) { edgeSince = DateTime.MaxValue; HideDock(); return; }
+
+            // Guardia rapida: si Windows re-mostro su barra de tareas (ej. por notificacion o borde inferior), ocultarla al instante
+            if (cfg.HideTaskbar && !trayCloaked && DateTime.Now >= trayUntil && cachedMainTray != IntPtr.Zero && N.IsWindowVisible(cachedMainTray))
+                HideTaskbarIfShown();
+
+            // Re-verificar si cambio el titulo de pestana a Google Meet / Zoom / Teams cada ~1s (en vez de cada 120ms)
+            edgeTickCount++;
+            if ((edgeTickCount % 8) == 0)
+            {
+                IntPtr fgNow = N.GetForegroundWindow();
+                if (fgNow != IntPtr.Zero && fgNow != Handle)
+                    fgIsMeeting = IsVideoCallWindow(fgNow);
+            }
+
             Point c = Cursor.Position;
             var mouseScr = Screen.FromPoint(c);
             if (cfg.MultiMonitor && Screen.AllScreens.Length > 1 && mouseScr.DeviceName != curScreen.DeviceName)
             {
                 var mb = mouseScr.Bounds;
-                if (c.Y >= mb.Bottom - 4 && c.X >= mb.Left + mb.Width * 0.15f && c.X <= mb.Right - mb.Width * 0.15f && !FullscreenApp.Active(Handle, mouseScr))
+                if (c.Y >= mb.Bottom - 2 && c.X >= mb.Left + mb.Width * 0.15f && c.X <= mb.Right - mb.Width * 0.15f &&
+                    !(cfg.AutoHideInMeetings && fgIsMeeting) && !FullscreenApp.Active(Handle, mouseScr))
                 {
                     curScreen = mouseScr;
                     Relayout();
@@ -1937,7 +2960,12 @@ namespace MacDock
             }
 
             if (cfg.HotCorners && !fullApp) corners.Tick(cfg.MultiMonitor ? mouseScr : Screen.PrimaryScreen, bar != null);
-            bool hide = fullApp || (cfg.AutoHide && !cfg.ReserveSpace && Covered());
+            bool curFull = FullscreenApp.Active(Handle, cfg.MultiMonitor ? curScreen : Screen.PrimaryScreen);
+            if (curFull != fullApp && bar != null) bar.CheckFullscreenState();
+            if (curFull) { edgeSince = DateTime.MaxValue; HideDock(); return; }
+
+            bool inMeeting = cfg.AutoHideInMeetings && fgIsMeeting && !cfg.ReserveSpace;
+            bool hide = inMeeting || (cfg.AutoHide && !cfg.ReserveSpace && Covered());
             var b = (cfg.MultiMonitor ? curScreen : Screen.PrimaryScreen).Bounds;
             bool inX = c.X >= winX && c.X <= winX + W;
             float zoneTop = winY + BarTop - (mag > 0.05f ? Ic * (MaxMag - 1f) : 0f) - 10 * s;
@@ -1946,28 +2974,50 @@ namespace MacDock
             if (!hide)
             {
                 peeking = false;
+                edgeSince = DateTime.MaxValue;
                 if (!DockShown) ShowDock();
                 return;
             }
             if (!DockShown)
             {
-                if (inX && c.Y >= b.Bottom - 2) { peeking = true; leaveSince = DateTime.MaxValue; ShowDock(); }
+                // Retardo inteligente estilo macOS al tocar el ultimo pixel inferior (90ms normal, 450ms en Google Meet/Zoom/Teams)
+                // para que bajar el mouse a dar clic en Silenciar/Camara/Colgar no levante el Dock por accidente, pero responda agil en uso normal.
+                if (inX && c.Y >= b.Bottom - 2)
+                {
+                    if (edgeSince == DateTime.MaxValue) edgeSince = DateTime.Now;
+                    int dwellMs = inMeeting ? 450 : 90;
+                    if ((DateTime.Now - edgeSince).TotalMilliseconds >= dwellMs)
+                    {
+                        edgeSince = DateTime.MaxValue;
+                        peeking = true;
+                        leaveSince = DateTime.MaxValue;
+                        ShowDock();
+                    }
+                }
+                else
+                {
+                    edgeSince = DateTime.MaxValue;
+                }
                 return;
             }
+            edgeSince = DateTime.MaxValue;
             if (overZone) { peeking = true; leaveSince = DateTime.MaxValue; return; }
             if (leaveSince == DateTime.MaxValue) { leaveSince = DateTime.Now; return; }
-            if ((DateTime.Now - leaveSince).TotalMilliseconds > (peeking ? 600 : 0)) { leaveSince = DateTime.MaxValue; HideDock(); }
+            int hideDelay = inMeeting ? 150 : (peeking ? 420 : 0);
+            if ((DateTime.Now - leaveSince).TotalMilliseconds > hideDelay) { leaveSince = DateTime.MaxValue; HideDock(); }
         }
 
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == 0x0312 && m.WParam.ToInt32() == 7) { Spotlight.Toggle(light, s); return; }
+            if (m.Msg == 0x0312 && m.WParam.ToInt32() == 9) { ToggleManualDockHidden(); return; }
             if (m.Msg == 0x0312 && m.WParam.ToInt32() == 8)
             {
                 if (QuickLook.IsOpenAndFocused()) QuickLook.Toggle(null, light);
                 else QuickLookExplorer(N.GetForegroundWindow());
                 return;
             }
+            if (m.Msg == WM_TRASHCHANGED) { OnTrashChanged(); return; }
             if (msgFinder != 0 && m.Msg == msgFinder) { Finder.OpenOrFocus(light, s); return; }
             if (msgSpot != 0 && m.Msg == msgSpot) { Spotlight.Toggle(light, s); return; }
             if (m.Msg == appBarMsg && appBarMsg != 0)
@@ -1979,6 +3029,7 @@ namespace MacDock
                 BeginInvoke(new Action(() =>
                 {
                     SetupTaskbar();
+                    InstallTaskbarGuard();
                     if (appBarOn) { appBarOn = false; RegisterAppBar(); }
                     if (bar != null) bar.ReRegister();
                     foreach (int delay in new[] { 700, 1800, 3200 })
@@ -2001,6 +3052,7 @@ namespace MacDock
             if (restored) return;
             restored = true;
             try { slow.Stop(); fast.Stop(); edge.Stop(); } catch { }
+            try { UncloakTaskbar(true); } catch { }
             if (loweredRefresh) RestoreRefresh();
             try { nap.WakeAll(); } catch { }
             try { StopMacFeatures(); } catch { }
@@ -2018,6 +3070,10 @@ namespace MacDock
             }
             catch { }
             try { foreach (var t in Trays()) N.ShowWindow(t, 5); } catch { }
+            try { if (File.Exists(Program.TaskbarStateFile)) File.Delete(Program.TaskbarStateFile); } catch { }
+            try { if (rbNotifyId != 0) { SHChangeNotifyDeregister(rbNotifyId); rbNotifyId = 0; } } catch { }
+            try { if (rbTimer != null) rbTimer.Stop(); } catch { }
+            try { ReleaseDib(); } catch { }
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)

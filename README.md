@@ -8,7 +8,7 @@
 
 Dock con efecto lupa · Barra superior · Finder · Spotlight · Quick Look · Botones de colores · Más batería
 
-~**15–20 MB de RAM** en total · ~0 % de CPU en reposo · Sin administrador · 100 % reversible
+**Poca RAM** (unas decenas de MB) · ~0 % de CPU en reposo · Sin administrador · 100 % reversible
 
 [**⬇️ Descargar el instalador**](descargas/MacDock-Instalador.zip) · [¿Qué hace?](#qué-incluye) · [Instalar](#instalación) · [Desinstalar](#desinstalar) · [Preguntas](#preguntas-frecuentes)
 
@@ -20,7 +20,7 @@ Dock con efecto lupa · Barra superior · Finder · Spotlight · Quick Look · B
 
 ## ¿Qué es?
 
-MacDock es **un solo programa pequeño (~350 KB)** hecho en C# con el compilador que **ya trae Windows** (.NET Framework). No usa Electron, ni Rainmeter, ni programas de terceros, y no inyecta código en otras apps.
+MacDock es **un solo programa pequeño (~600 KB)** hecho en C# con el compilador que **ya trae Windows** (.NET Framework). No usa Electron, ni Rainmeter, ni programas de terceros, y no inyecta código en otras apps.
 
 Incluye además un **menú de ajustes** (un script de PowerShell) que cambia la configuración de Windows para que se vea como un Mac y para que **la batería dure más**. Todo lo que cambia se guarda en un respaldo y se puede deshacer con una tecla.
 
@@ -101,7 +101,7 @@ Incluye además un **menú de ajustes** (un script de PowerShell) que cambia la 
 
 | | RAM | CPU |
 |---|---|---|
-| Dock + barra superior + botones + Spotlight (en reposo) | **~15–20 MB** | ~0 % |
+| Dock + barra superior + botones + Spotlight (en reposo) | **unas decenas de MB** | ~0 % |
 | Finder / Quick Look | solo mientras están abiertos | — |
 | Ajustes de Windows | **0 MB** (es configuración) | — |
 

@@ -5,7 +5,9 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace MacDock
 {
@@ -96,6 +98,128 @@ namespace MacDock
             while (Directory.Exists(p) || File.Exists(p)) { p = Path.Combine(parent, name + " (" + i + ")"); i++; }
             Directory.CreateDirectory(p);
             return p;
+        }
+
+        public static string NewFile(string parent, string baseName, string ext, string initialText = "", byte[] rawBytes = null, string templateFile = null)
+        {
+            if (!ext.StartsWith(".")) ext = "." + ext;
+            string p = Path.Combine(parent, baseName + ext);
+            int i = 2;
+            while (File.Exists(p) || Directory.Exists(p))
+            {
+                p = Path.Combine(parent, baseName + " (" + i + ")" + ext);
+                i++;
+            }
+            if (!string.IsNullOrEmpty(templateFile) && File.Exists(templateFile))
+                File.Copy(templateFile, p, false);
+            else if (rawBytes != null)
+                File.WriteAllBytes(p, rawBytes);
+            else if (!string.IsNullOrEmpty(initialText))
+                File.WriteAllText(p, initialText, new UTF8Encoding(false));
+            else
+                File.WriteAllBytes(p, new byte[0]);
+            return p;
+        }
+
+        public static string NewZipFile(string parent)
+        {
+            byte[] emptyZip = new byte[22];
+            emptyZip[0] = 0x50; emptyZip[1] = 0x4B; emptyZip[2] = 0x05; emptyZip[3] = 0x06;
+            return NewFile(parent, "Nueva carpeta comprimida", ".zip", null, emptyZip, null);
+        }
+
+        public static void NewShortcutWizard(string parent)
+        {
+            try { Process.Start("rundll32.exe", "appwiz.cpl,NewLinkHere " + parent); } catch (Exception ex) { Program.Log(ex); }
+        }
+
+        public class ShellNewTemplate
+        {
+            public string Label;
+            public string BaseName;
+            public string Ext;
+            public byte[] Data;
+            public string TemplatePath;
+        }
+
+        static List<ShellNewTemplate> cachedTemplates;
+        public static List<ShellNewTemplate> GetInstalledShellNewTemplates()
+        {
+            if (cachedTemplates != null) return cachedTemplates;
+            var list = new List<ShellNewTemplate>();
+            string[][] candidates = new[]
+            {
+                new[] { ".docx", "Documento de Microsoft Word", "Nuevo documento de Word" },
+                new[] { ".xlsx", "Hoja de cálculo de Microsoft Excel", "Nueva hoja de cálculo de Excel" },
+                new[] { ".pptx", "Presentación de Microsoft PowerPoint", "Nueva presentación de PowerPoint" },
+                new[] { ".rar",  "Archivo WinRAR", "Nuevo archivo WinRAR" },
+                new[] { ".accdb","Base de datos de Microsoft Access", "Nueva base de datos de Access" },
+                new[] { ".pub",  "Publicación de Microsoft Publisher", "Nueva publicación de Publisher" },
+                new[] { ".odt",  "Texto OpenDocument", "Nuevo texto OpenDocument" },
+                new[] { ".ods",  "Hoja de cálculo OpenDocument", "Nueva hoja de cálculo OpenDocument" }
+            };
+            foreach (var c in candidates)
+            {
+                try
+                {
+                    string ext = c[0];
+                    using (var ek = Registry.ClassesRoot.OpenSubKey(ext))
+                    {
+                        if (ek == null) continue;
+                        string progId = Convert.ToString(ek.GetValue(null) ?? "");
+                        RegistryKey sn = ek.OpenSubKey("ShellNew");
+                        if (sn == null && !string.IsNullOrEmpty(progId))
+                            sn = ek.OpenSubKey(progId + "\\ShellNew");
+                        if (sn == null) continue;
+                        using (sn)
+                        {
+                            byte[] data = sn.GetValue("Data") as byte[];
+                            string fn = Convert.ToString(sn.GetValue("FileName") ?? "");
+                            string tplPath = ResolveTemplatePath(fn);
+                            bool hasNull = sn.GetValue("NullFile") != null;
+                            if (data != null || !string.IsNullOrEmpty(tplPath) || hasNull)
+                            {
+                                list.Add(new ShellNewTemplate
+                                {
+                                    Label = c[1] + " (" + ext + ")",
+                                    BaseName = c[2],
+                                    Ext = ext,
+                                    Data = data,
+                                    TemplatePath = tplPath
+                                });
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+            cachedTemplates = list;
+            return list;
+        }
+
+        static string ResolveTemplatePath(string fn)
+        {
+            if (string.IsNullOrEmpty(fn)) return null;
+            if (File.Exists(fn)) return fn;
+            string[] dirs = new[]
+            {
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "ShellNew"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Templates)),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonTemplates)),
+                @"C:\Program Files\Microsoft Office\root\VFS\Windows\ShellNew",
+                @"C:\Program Files (x86)\Microsoft Office\root\VFS\Windows\ShellNew"
+            };
+            foreach (var d in dirs)
+            {
+                try
+                {
+                    if (string.IsNullOrEmpty(d)) continue;
+                    string p = Path.Combine(d, Path.GetFileName(fn));
+                    if (File.Exists(p)) return p;
+                }
+                catch { }
+            }
+            return null;
         }
 
         public static void Open(string path)

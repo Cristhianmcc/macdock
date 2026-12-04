@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Reflection;
@@ -12,6 +13,8 @@ using System.Text;
 [assembly: AssemblyCompany("MacDock Open Source Project")]
 [assembly: AssemblyProduct("MacDock")]
 [assembly: AssemblyCopyright("Copyright © 2026 MacDock Contributors - MIT License")]
+[assembly: ComVisible(false)]
+[assembly: Guid("9A8F4E2D-6C15-4D83-B940-3E7A12C5D809")]
 [assembly: AssemblyVersion("3.9.0.0")]
 [assembly: AssemblyFileVersion("3.9.0.0")]
 
@@ -54,6 +57,8 @@ namespace MacDock
         [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hdc);
         [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
         [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr hObject);
+        [DllImport("gdi32.dll")] public static extern IntPtr CreateRectRgn(int x1, int y1, int x2, int y2);
+        [DllImport("user32.dll")] public static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
         [DllImport("gdi32.dll")] public static extern int GetObject(IntPtr h, int c, out DIBSECTION pv);
 
         [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
@@ -68,13 +73,19 @@ namespace MacDock
         [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
         [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, int cmd);
         [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int idx);
+        [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr h, int idx, int val);
+        [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr h, uint crKey, byte bAlpha, uint dwFlags);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextLength(IntPtr h);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int max);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int max);
         [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+        [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h);
+        [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+        [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
         [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+        [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int cmd);
         [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
         [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, int flags, IntPtr extra);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int RegisterWindowMessage(string s);
@@ -101,12 +112,29 @@ namespace MacDock
         public static string ClassOf(IntPtr h) { var sb = new StringBuilder(256); GetClassName(h, sb, 256); return sb.ToString(); }
         public static string TitleOf(IntPtr h) { var sb = new StringBuilder(512); GetWindowText(h, sb, 512); return sb.ToString(); }
 
+        static readonly object pidCacheLock = new object();
+        static readonly Dictionary<uint, KeyValuePair<long, string>> pidPathCache = new Dictionary<uint, KeyValuePair<long, string>>();
+
         public static string ProcessPath(uint pid)
         {
+            if (pid <= 4) return "";
+            long now = Environment.TickCount & 0x7FFFFFFF;
+            lock (pidCacheLock)
+            {
+                KeyValuePair<long, string> entry;
+                if (pidPathCache.TryGetValue(pid, out entry) && (now - entry.Key) >= 0 && (now - entry.Key) < 30000)
+                    return entry.Value;
+                if (pidPathCache.Count > 512) pidPathCache.Clear();
+            }
+            string result = "";
             IntPtr h = OpenProcess(0x1000, false, pid);
-            if (h == IntPtr.Zero) return "";
-            try { var sb = new StringBuilder(1024); int n = 1024; return QueryFullProcessImageName(h, 0, sb, ref n) ? sb.ToString() : ""; }
-            finally { CloseHandle(h); }
+            if (h != IntPtr.Zero)
+            {
+                try { var sb = new StringBuilder(1024); int n = 1024; result = QueryFullProcessImageName(h, 0, sb, ref n) ? sb.ToString() : ""; }
+                finally { CloseHandle(h); }
+            }
+            lock (pidCacheLock) { pidPathCache[pid] = new KeyValuePair<long, string>(now, result); }
+            return result;
         }
 
         public static void PressKeys(params byte[] vks)
@@ -453,8 +481,15 @@ namespace MacDock
         [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref N.POINT p);
         static readonly string[] ShellClasses = { "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Windows.UI.Core.CoreWindow",
             "XamlExplorerHostIslandWindow", "TopLevelWindowForOverflowXamlIsland", "#32768", "MultitaskingViewFrame", "ForegroundStaging", "CabinetWClass",
-            "ScreenClippingWindow", "Xaml_WindowedPopupClass", "ToolTips_class32", "SysShadow" };
+            "ScreenClippingWindow", "Xaml_WindowedPopupClass", "ToolTips_class32", "SysShadow", "TaskListThumbnailWnd", "TaskListOverlayWnd" };
         static readonly uint myPid = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+
+        static readonly string[] GameClasses = {
+            "UnityWndClass", "UnrealWindow", "LaunchUnrealUWindowsClient", "SDL_app", "GLFW30",
+            "RiotWindowClass", "Valve001", "CryENGINE", "grcWindow", "Respawn001", "Frostbite",
+            "REDengine", "Godot_Engine", "Direct3DWindowClass", "TankWindowClass", "LWJGL",
+            "CoD", "IW8", "IW9", "VALORANT", "R6Game", "ApexWindow", "Warcraft III", "GxWindowClass"
+        };
 
         public static bool IsIgnoredOverlayProcess(uint pid)
         {
@@ -463,61 +498,163 @@ namespace MacDock
             string fn = System.IO.Path.GetFileNameWithoutExtension(p).ToLowerInvariant();
             return fn == "screenclippinghost" || fn == "snippingtool" || fn == "lightshot" || fn == "sharex" ||
                    fn == "flameshot" || fn == "greenshot" || fn == "picpick" || fn == "searchhost" ||
-                   fn == "shellexperiencehost" || fn == "startmenuexperiencehost" || fn == "textinputhost" || fn == "lockapp";
+                   fn == "shellexperiencehost" || fn == "startmenuexperiencehost" || fn == "textinputhost" || fn == "lockapp" ||
+                   fn == "rtss" || fn == "rtsshooksloader64" || fn == "msiafterburner" || fn == "nvidia overlay" ||
+                   fn == "nvcontainer" || fn == "gamebar" || fn == "xboxgamebar" || fn == "overwolf" ||
+                   fn == "overwolfbrowser" || fn == "medal" || fn == "medalencoder" || fn == "easyanticheat_eos" ||
+                   fn == "beservice" || fn == "vgtray" || fn == "faceitclient";
+        }
+
+        // Detecta motores de videojuegos y ventanas graficas directas para que MacButtons nunca dibuje ni envie mensajes sobre juegos
+        public static bool IsGameWindow(IntPtr h, uint pid)
+        {
+            if (IsIgnoredOverlayProcess(pid)) return true;
+            string cls = N.ClassOf(h);
+            if (string.IsNullOrEmpty(cls)) return false;
+            for (int i = 0; i < GameClasses.Length; i++)
+                if (cls.Equals(GameClasses[i], StringComparison.OrdinalIgnoreCase) || cls.StartsWith(GameClasses[i], StringComparison.OrdinalIgnoreCase))
+                    return true;
+            return false;
+        }
+
+        // True si la ventana en primer plano es un juego / app a pantalla completa o sin bordes en CUALQUIER monitor
+        public static bool AnyActive(IntPtr me)
+        {
+            try
+            {
+                IntPtr fg = N.GetForegroundWindow();
+                if (fg == IntPtr.Zero || fg == me || N.IsIconic(fg)) return false;
+                var scr = System.Windows.Forms.Screen.FromHandle(fg);
+                return ActiveForegroundOnly(me, fg, scr);
+            }
+            catch { return false; }
+        }
+
+        static bool ActiveForegroundOnly(IntPtr me, IntPtr fg, System.Windows.Forms.Screen want)
+        {
+            string cls = N.ClassOf(fg);
+            if (Array.IndexOf(ShellClasses, cls) >= 0) return false;
+            uint pid; N.GetWindowThreadProcessId(fg, out pid);
+            if (pid == myPid || IsIgnoredOverlayProcess(pid)) return false;
+            var scr = System.Windows.Forms.Screen.FromHandle(fg);
+            if (scr.DeviceName != want.DeviceName) return false;
+
+            var b = scr.Bounds;
+            var wa = scr.WorkingArea;
+
+            // Usar borde visible real (DWMWA_EXTENDED_FRAME_BOUNDS = 9) para que las sombras invisibles de Windows 11 no inflen el tamano
+            N.RECT wr;
+            if (N.DwmGetWindowAttribute(fg, 9, out wr, 16) != 0 && !N.GetWindowRect(fg, out wr)) return false;
+            int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+
+            // Nunca tratar overlays multi-monitor (como herramientas de captura de pantalla) como juego a pantalla completa
+            if (ww > b.Width + 32 || wh > b.Height + 32 || wr.left < b.Left - 24 || wr.right > b.Right + 24)
+                return false;
+
+            int st;
+            if (SHQueryUserNotificationState(out st) == 0 && (st == 3 || st == 4) && scr.Primary) return true;   // D3D exclusivo o modo presentacion
+
+            bool coversFullMonitor = (wr.left <= b.Left + 2 && wr.top <= b.Top + 2 && wr.right >= b.Right - 2 && wr.bottom >= b.Bottom - 2);
+            bool belowMenuBar = (wa.Top > b.Top + 4) && (wr.top >= wa.Top - 4);
+            int style = N.GetWindowLong(fg, -16);
+            bool hasCaption = (style & 0x00C00000) == 0x00C00000;    // WS_CAPTION
+            bool hasThickFrame = (style & 0x00040000) == 0x00040000; // WS_THICKFRAME
+            bool zoomed = N.IsZoomed(fg);
+            bool isModernApp = (cls == "Chrome_WidgetWin_1" || cls == "ApplicationFrameWindow" || cls == "CASCADIA_HOSTING_WINDOW_CLASS" || cls == "WinUIDesktopWin32WindowClass");
+
+            // Apps Chromium/Electron/WinUI (Chrome, Edge, Netflix, Antigravity, VS Code, Discord):
+            // - Maximizada normal: empieza DEBAJO de la barra superior (belowMenuBar) o mantiene WS_CAPTION + WS_THICKFRAME -> NO es pantalla completa.
+            // - Netflix / YouTube / F11 pantalla completa: incluso si conserva WS_MAXIMIZE, cubre todo el monitor b.Top..b.Bottom
+            //   (tapa la barra superior) y quita WS_CAPTION/WS_THICKFRAME (o es app UWP ApplicationFrameWindow a pantalla completa).
+            if (zoomed && isModernApp)
+            {
+                if (belowMenuBar) return false;
+                if (hasCaption && hasThickFrame && cls != "ApplicationFrameWindow") return false;
+                if (coversFullMonitor) return true;
+                return false;
+            }
+
+            // 1) "Pantalla completa sin bordes" real: el area cliente cubre TODO el monitor (desde b.Top hasta b.Bottom, tapando la barra superior)
+            N.RECT c;
+            if (GetClientRect(fg, out c))
+            {
+                var p = new N.POINT(); ClientToScreen(fg, ref p);
+                int cw = c.right - c.left, ch = c.bottom - c.top;
+                if (cw <= b.Width + 16 && ch <= b.Height + 16 &&
+                    p.x >= b.Left - 4 && p.x <= b.Left + 2 && p.y >= b.Top - 4 && p.y <= b.Top + 2 &&
+                    p.x + cw >= b.Right - 2 && p.y + ch >= b.Bottom - 2)
+                    return true;
+            }
+
+            // 2) Ventana sin bordes (sin WS_CAPTION o sin WS_THICKFRAME) cubriendo el monitor COMPLETO (b.Top..b.Bottom, nunca solo WorkingArea)
+            if ((!hasCaption || !hasThickFrame) && coversFullMonitor && !belowMenuBar)
+                return true;
+            // 3) QUNS_BUSY cubriendo este monitor completo
+            if (st == 2 && !zoomed && coversFullMonitor && !belowMenuBar)
+                return true;
+            return false;
+        }
+
+        // Verifica si un juego o video (ej. Netflix/YouTube) en pantalla completa cubre este monitor aunque el usuario haga clic en otro monitor
+        static bool HasBorderlessFullOnScreen(IntPtr me, System.Windows.Forms.Screen want)
+        {
+            bool found = false;
+            var b = want.Bounds;
+            var wa = want.WorkingArea;
+            N.EnumWindows((h, l) =>
+            {
+                if (h == me || !N.IsWindowVisible(h) || N.IsIconic(h)) return true;
+                int cloaked;
+                if (N.DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
+                string cls = N.ClassOf(h);
+                if (Array.IndexOf(ShellClasses, cls) >= 0) return true;
+                uint pid; N.GetWindowThreadProcessId(h, out pid);
+                if (pid == myPid || IsIgnoredOverlayProcess(pid)) return true;
+                int ex = N.GetWindowLong(h, -20);
+                if ((ex & 0x80) != 0 || (ex & 0x20) != 0) return true; // ToolWindow o click-through overlay
+                var scr = System.Windows.Forms.Screen.FromHandle(h);
+                if (scr.DeviceName != want.DeviceName) return true;
+
+                N.RECT wr;
+                if (N.DwmGetWindowAttribute(h, 9, out wr, 16) != 0 && !N.GetWindowRect(h, out wr)) return true;
+                int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+                if (ww > b.Width + 32 || wh > b.Height + 32) return true;
+
+                bool coversFullMonitor = (wr.left <= b.Left + 2 && wr.top <= b.Top + 2 && wr.right >= b.Right - 2 && wr.bottom >= b.Bottom - 2);
+                bool belowMenuBar = (wa.Top > b.Top + 4) && (wr.top >= wa.Top - 4);
+                bool zoomed = N.IsZoomed(h);
+                int style = N.GetWindowLong(h, -16);
+                bool hasCaption = (style & 0x00C00000) == 0x00C00000;
+                bool hasThickFrame = (style & 0x00040000) == 0x00040000;
+                if (coversFullMonitor && !belowMenuBar)
+                {
+                    bool isNormalMaxChrome = zoomed && hasCaption && hasThickFrame && cls != "ApplicationFrameWindow";
+                    if (!isNormalMaxChrome && (!hasCaption || !hasThickFrame || cls == "ApplicationFrameWindow"))
+                    {
+                        found = true;
+                        return false;
+                    }
+                }
+                // Si encontramos una ventana normal encima en este monitor, dejar de buscar debajo
+                if (ww > b.Width / 2 && wh > b.Height / 2) return false;
+                return true;
+            }, IntPtr.Zero);
+            return found;
         }
 
         public static bool Active(IntPtr me, System.Windows.Forms.Screen targetScreen = null)
         {
             try
             {
-                IntPtr fg = N.GetForegroundWindow();
-                if (fg == IntPtr.Zero || fg == me || N.IsIconic(fg)) return false;
-                string cls = N.ClassOf(fg);
-                if (Array.IndexOf(ShellClasses, cls) >= 0) return false;
-                uint pid; N.GetWindowThreadProcessId(fg, out pid);
-                if (pid == myPid || IsIgnoredOverlayProcess(pid)) return false;
-                var scr = System.Windows.Forms.Screen.FromHandle(fg);
                 var want = targetScreen ?? System.Windows.Forms.Screen.PrimaryScreen;
-                if (scr.DeviceName != want.DeviceName) return false;
-
-                var b = scr.Bounds;
-                var wa = scr.WorkingArea;
-
-                N.RECT wr;
-                if (!N.GetWindowRect(fg, out wr)) return false;
-                int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
-
-                // Nunca tratar overlays multi-monitor (como herramientas de captura de pantalla que abarcan varios monitores) como juego a pantalla completa
-                if (ww > b.Width + 32 || wh > b.Height + 32 || wr.left < b.Left - 24 || wr.right > b.Right + 24)
-                    return false;
-
-                int st;
-                if (SHQueryUserNotificationState(out st) == 0 && (st == 3 || st == 4) && scr.Primary) return true;   // D3D exclusivo o modo presentacion
-
-                // 1) "Pantalla completa sin bordes" clasica: el area cliente cubre exactamente este monitor (con tolerancia de 2px de Windows 11).
-                N.RECT c;
-                if (GetClientRect(fg, out c))
+                IntPtr fg = N.GetForegroundWindow();
+                if (fg != IntPtr.Zero && fg != me && !N.IsIconic(fg))
                 {
-                    var p = new N.POINT(); ClientToScreen(fg, ref p);
-                    int cw = c.right - c.left, ch = c.bottom - c.top;
-                    if (cw <= b.Width + 16 && ch <= b.Height + 16 &&
-                        p.x >= b.Left - 8 && p.x <= b.Left + 2 && p.y >= b.Top - 8 && p.y <= b.Top + 2 &&
-                        p.x + cw >= b.Right - 2 && p.y + ch >= b.Bottom - 2)
-                        return true;
+                    var scr = System.Windows.Forms.Screen.FromHandle(fg);
+                    if (scr.DeviceName == want.DeviceName)
+                        return ActiveForegroundOnly(me, fg, want);
                 }
-
-                int style = N.GetWindowLong(fg, -16);
-                bool hasCaption = (style & 0x00C00000) == 0x00C00000; // WS_CAPTION
-                // 2) Ventana sin bordes (sin WS_CAPTION, ej. juegos en "Ventana sin bordes" en Windows 11) que ocupa este monitor:
-                if (!hasCaption)
-                {
-                    if (ww >= b.Width - 4 && wh >= b.Height - 4) return true;
-                    if (ww >= wa.Width - 4 && wh >= wa.Height - 4 && !N.IsZoomed(fg)) return true;
-                }
-                // 3) Si SHQueryUserNotificationState reporta QUNS_BUSY (2) y la ventana cubre exactamente este monitor:
-                if (st == 2 && wr.left >= b.Left - 8 && wr.left <= b.Left + 2 && wr.top <= b.Top + 2 && wr.right >= b.Right - 2 && wr.bottom >= b.Bottom - 2)
-                    return true;
-                return false;
+                return HasBorderlessFullOnScreen(me, want);
             }
             catch { return false; }
         }

@@ -23,20 +23,52 @@ namespace MacDock
             if (Current != null && !Current.IsDisposed)
             {
                 if (Current.WindowState == FormWindowState.Minimized) Current.WindowState = FormWindowState.Normal;
-                Current.Activate(); N.SetForegroundWindow(Current.Handle);
                 if (path != null) Current.Navigate(path, true);
+                Current.ForceForeground();
                 return;
             }
             Current = new Finder(light, s);
-            Current.FormClosed += (o, e) => { Current = null; GC.Collect(); };
+            Current.FormClosed += (o, e) =>
+            {
+                if (Current != null && Current.activeShellMenu != null) { Current.activeShellMenu.Dispose(); Current.activeShellMenu = null; }
+                Current = null;
+                GC.Collect();
+            };
             Current.Show();
             Current.Navigate(path ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), true);
+            Current.ForceForeground();
+        }
+
+        public void ForceForeground()
+        {
+            try
+            {
+                if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                N.keybd_event(0x12, 0, 2, IntPtr.Zero); // Desbloquea SetForegroundWindow desde el Dock (WS_EX_NOACTIVATE)
+                IntPtr fgWnd = N.GetForegroundWindow();
+                uint myTid = N.GetCurrentThreadId();
+                uint fgPid;
+                uint fgTid = fgWnd != IntPtr.Zero ? N.GetWindowThreadProcessId(fgWnd, out fgPid) : 0;
+                bool attached = false;
+                if (fgTid != 0 && fgTid != myTid) attached = N.AttachThreadInput(fgTid, myTid, true);
+                TopMost = true;
+                N.BringWindowToTop(Handle);
+                N.SetForegroundWindow(Handle);
+                Activate();
+                TopMost = false;
+                if (attached) N.AttachThreadInput(fgTid, myTid, false);
+                if (list != null && !list.IsDisposed) list.Focus();
+            }
+            catch { }
         }
 
         [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
         [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr h, string app, string idList);
         [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
         [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")] static extern IntPtr SendMessageStr(IntPtr h, int msg, IntPtr w, string l);
+
+        // Antes: ".png.jpg...".Contains(ext) daba falsos positivos (".jp", ".mp", ".g"...)
+        static readonly HashSet<string> ThumbExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".mp4", ".mov", ".mkv", ".avi", ".pdf", ".heic" };
 
         class SideItem { public string Title, Path; public bool Header; public Bitmap Icon; public RectangleF Rect; }
 
@@ -119,7 +151,7 @@ namespace MacDock
             list = new ListView
             {
                 Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, BackColor = bg, ForeColor = fg, Font = fUi,
-                LargeImageList = bigImgs, SmallImageList = smallImgs, View = View.LargeIcon, LabelEdit = true,
+                LargeImageList = bigImgs, SmallImageList = smallImgs, View = View.Details, LabelEdit = true,
                 AllowDrop = true, FullRowSelect = true, HideSelection = false, MultiSelect = true
             };
             typeof(Control).GetProperty("DoubleBuffered", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).SetValue(list, true, null);
@@ -167,6 +199,16 @@ namespace MacDock
             base.OnHandleCreated(e);
             int dark = light ? 0 : 1; DwmSetWindowAttribute(Handle, 20, ref dark, 4);
             int round = 2; DwmSetWindowAttribute(Handle, 33, ref round, 4);
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            ThemeList();
+            ForceForeground();
+            var t = new System.Windows.Forms.Timer { Interval = 45 };
+            t.Tick += (o, a) => { t.Stop(); t.Dispose(); if (!IsDisposed) ForceForeground(); };
+            t.Start();
         }
 
         void ThemeList()
@@ -254,7 +296,7 @@ namespace MacDock
             try
             {
                 string safe = q.Replace("'", "''").Replace("\"", "");
-                string scope = current.Replace('\\', '/');
+                string scope = current.Replace('\\', '/').Replace("'", "''"); // carpetas con apostrofe (ej. D'Angelo) rompian la busqueda
                 using (var cn = new OleDbConnection("Provider=Search.CollatorDSO;Extended Properties='Application=Windows';"))
                 {
                     cn.Open();
@@ -295,6 +337,56 @@ namespace MacDock
             return t;
         }
 
+        static readonly object IconCacheLock = new object();
+        static readonly Dictionary<string, Bitmap> SharedExtIcons = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, Bitmap> SharedThumbCache = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
+        static readonly Queue<string> SharedThumbOrder = new Queue<string>();
+
+        static bool IsUniqueIconExt(string ext)
+        {
+            if (string.IsNullOrEmpty(ext)) return true;
+            return ext == ".exe" || ext == ".lnk" || ext == ".ico" || ext == ".url" || ext == ".msi" || ext == ".cur" || ext == ".ani" ||
+                   ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".gif" || ext == ".bmp" || ext == ".webp" ||
+                   ext == ".mp4" || ext == ".mov" || ext == ".mkv" || ext == ".avi" || ext == ".pdf" || ext == ".heic";
+        }
+
+        static Bitmap CloneCachedIcon(string key, bool byExt)
+        {
+            lock (IconCacheLock)
+            {
+                Bitmap src;
+                if (byExt ? SharedExtIcons.TryGetValue(key, out src) : SharedThumbCache.TryGetValue(key, out src))
+                    return src != null ? (Bitmap)src.Clone() : null;
+            }
+            return null;
+        }
+
+        static void StoreCachedIcon(string key, Bitmap bmp, bool byExt)
+        {
+            if (bmp == null) return;
+            lock (IconCacheLock)
+            {
+                if (byExt)
+                {
+                    if (!SharedExtIcons.ContainsKey(key)) SharedExtIcons[key] = (Bitmap)bmp.Clone();
+                }
+                else
+                {
+                    if (!SharedThumbCache.ContainsKey(key))
+                    {
+                        if (SharedThumbOrder.Count >= 220)
+                        {
+                            string oldKey = SharedThumbOrder.Dequeue();
+                            Bitmap oldBmp;
+                            if (SharedThumbCache.TryGetValue(oldKey, out oldBmp)) { try { oldBmp.Dispose(); } catch { } SharedThumbCache.Remove(oldKey); }
+                        }
+                        SharedThumbCache[key] = (Bitmap)bmp.Clone();
+                        SharedThumbOrder.Enqueue(key);
+                    }
+                }
+            }
+        }
+
         void Fill(List<string> paths)
         {
             int seq = ++loadSeq;
@@ -303,8 +395,12 @@ namespace MacDock
             bigImgs.Images.Clear(); smallImgs.Images.Clear();
             AddPlaceholder("~dir", true); AddPlaceholder("~file", false);
             var items = new List<ListViewItem>();
-            foreach (var p in paths)
+            var needAsync = new List<KeyValuePair<int, string>>();
+            var addedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < paths.Count; i++)
             {
+                string p = paths[i];
                 bool dir = Directory.Exists(p);
                 var it = new ListViewItem(Path.GetFileName(p.TrimEnd('\\'))) { Tag = p, ImageKey = dir ? "~dir" : "~file" };
                 DateTime mt = DateTime.MinValue; long size = -1;
@@ -312,35 +408,106 @@ namespace MacDock
                 it.SubItems.Add(mt == DateTime.MinValue ? "" : mt.ToString("d MMM yyyy, HH:mm"));
                 it.SubItems.Add(TypeName(p, dir));
                 it.SubItems.Add(size < 0 ? "--" : FileOps.HumanSize(size));
+
+                if (!dir)
+                {
+                    string ext = Path.GetExtension(p).ToLowerInvariant();
+                    bool unique = IsUniqueIconExt(ext);
+                    string cacheKey = unique ? (p + "|" + mt.Ticks) : ext;
+                    string imgKey = unique ? ("u" + i) : ("e:" + ext);
+                    if (!unique && addedKeys.Contains(imgKey))
+                    {
+                        it.ImageKey = imgKey;
+                    }
+                    else
+                    {
+                        var cached = CloneCachedIcon(cacheKey, !unique);
+                        if (cached != null)
+                        {
+                            if (addedKeys.Add(imgKey))
+                            {
+                                bigImgs.Images.Add(imgKey, Fit(cached, bigImgs.ImageSize.Width));
+                                smallImgs.Images.Add(imgKey, Fit(cached, smallImgs.ImageSize.Width));
+                            }
+                            cached.Dispose();
+                            it.ImageKey = imgKey;
+                        }
+                        else
+                        {
+                            needAsync.Add(new KeyValuePair<int, string>(i, p + "|" + mt.Ticks));
+                        }
+                    }
+                }
+                else
+                {
+                    // Las carpetas comparten ~dir inmediatamente; solo pedir icono personalizado si tiene desktop.ini
+                    if (File.Exists(Path.Combine(p, "desktop.ini")))
+                        needAsync.Add(new KeyValuePair<int, string>(i, p + "|" + mt.Ticks));
+                }
                 items.Add(it);
             }
             list.Items.AddRange(items.ToArray());
             list.EndUpdate();
             UpdateStatus();
-            // iconos y miniaturas en segundo plano
-            var todo = paths.ToList();
+
+            if (needAsync.Count == 0) return;
+
+            // iconos y miniaturas pendientes en segundo plano (usando cache compartida por extension y LRU para miniaturas)
             int px = (int)(64 * s) <= 64 ? 96 : 128;
             var th = new Thread(() =>
             {
-                for (int i = 0; i < todo.Count; i++)
+                var fetchedExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int k = 0; k < needAsync.Count; k++)
                 {
                     if (seq != loadSeq || IsDisposed) return;
-                    string p = todo[i];
-                    string ext = Path.GetExtension(p).ToLowerInvariant();
-                    bool thumb = ".png.jpg.jpeg.gif.bmp.webp.mp4.mov.mkv.avi.pdf.heic".Contains(ext) && ext != "";
-                    var bmp = Shell.GetIcon(p, px, thumb ? 0 : 4);
+                    int idx = needAsync[k].Key;
+                    string raw = needAsync[k].Value;
+                    int bar = raw.LastIndexOf('|');
+                    string p = bar > 0 ? raw.Substring(0, bar) : raw;
+                    bool dir = Directory.Exists(p);
+                    string ext = dir ? "" : Path.GetExtension(p).ToLowerInvariant();
+                    bool unique = dir || IsUniqueIconExt(ext);
+                    string cacheKey = unique ? raw : ext;
+                    string imgKey = unique ? ("u" + idx) : ("e:" + ext);
+
+                    Bitmap bmp = null;
+                    if (!unique && fetchedExts.Contains(ext))
+                    {
+                        // Ya se extrajo esta extension en este mismo recorrido: solo enlazar el ImageKey en UI
+                        try
+                        {
+                            BeginInvoke(new Action(() =>
+                            {
+                                if (seq != loadSeq || IsDisposed) return;
+                                if (idx < list.Items.Count && (string)list.Items[idx].Tag == p) list.Items[idx].ImageKey = imgKey;
+                            }));
+                        }
+                        catch { return; }
+                        continue;
+                    }
+
+                    bmp = CloneCachedIcon(cacheKey, !unique);
+                    if (bmp == null)
+                    {
+                        bool thumb = !dir && ThumbExts.Contains(ext);
+                        bmp = Shell.GetIcon(p, px, thumb ? 0 : 4);
+                        if (bmp != null) StoreCachedIcon(cacheKey, bmp, !unique);
+                    }
                     if (bmp == null) continue;
-                    int idx = i;
+                    if (!unique) fetchedExts.Add(ext);
+
                     try
                     {
                         BeginInvoke(new Action(() =>
                         {
                             if (seq != loadSeq || IsDisposed) { bmp.Dispose(); return; }
-                            string key = "i" + idx;
-                            bigImgs.Images.Add(key, Fit(bmp, bigImgs.ImageSize.Width));
-                            smallImgs.Images.Add(key, Fit(bmp, smallImgs.ImageSize.Width));
+                            if (!bigImgs.Images.ContainsKey(imgKey))
+                            {
+                                bigImgs.Images.Add(imgKey, Fit(bmp, bigImgs.ImageSize.Width));
+                                smallImgs.Images.Add(imgKey, Fit(bmp, smallImgs.ImageSize.Width));
+                            }
                             bmp.Dispose();
-                            if (idx < list.Items.Count && (string)list.Items[idx].Tag == p) list.Items[idx].ImageKey = key;
+                            if (idx < list.Items.Count && (string)list.Items[idx].Tag == p) list.Items[idx].ImageKey = imgKey;
                         }));
                     }
                     catch { return; }
@@ -475,24 +642,90 @@ namespace MacDock
 
         void NewFolder()
         {
+            CreateNewItemAndEdit(() => FileOps.NewFolder(current));
+        }
+
+        void CreateNewItemAndEdit(Func<string> creator)
+        {
             try
             {
-                string p = FileOps.NewFolder(current);
+                string p = creator();
+                if (string.IsNullOrEmpty(p)) return;
                 LoadFolder();
-                var it = list.Items.Cast<ListViewItem>().FirstOrDefault(i => (string)i.Tag == p);
-                if (it != null) { it.Selected = true; it.EnsureVisible(); it.BeginEdit(); }
+                var it = list.Items.Cast<ListViewItem>().FirstOrDefault(i => string.Equals((string)i.Tag, p, StringComparison.OrdinalIgnoreCase));
+                if (it != null)
+                {
+                    list.SelectedItems.Clear();
+                    it.Selected = true;
+                    it.Focused = true;
+                    it.EnsureVisible();
+                    it.BeginEdit();
+                }
             }
             catch (Exception ex) { MessageBox.Show(this, ex.Message, "Finder"); }
         }
 
+        ToolStripMenuItem BuildNewSubmenu()
+        {
+            var nuevo = new ToolStripMenuItem("Nuevo");
+            Action<string, Func<string>> addNew = (label, creator) =>
+            {
+                var mi = new ToolStripMenuItem(label);
+                mi.Click += (o, e) => CreateNewItemAndEdit(creator);
+                nuevo.DropDownItems.Add(mi);
+            };
+
+            addNew("Carpeta", () => FileOps.NewFolder(current));
+            var lnkItem = new ToolStripMenuItem("Acceso directo...");
+            lnkItem.Click += (o, e) => FileOps.NewShortcutWizard(current);
+            nuevo.DropDownItems.Add(lnkItem);
+            nuevo.DropDownItems.Add(new ToolStripSeparator());
+
+            addNew("Documento de texto (.txt)", () => FileOps.NewFile(current, "Nuevo documento de texto", ".txt"));
+            addNew("Documento Markdown (.md)", () => FileOps.NewFile(current, "Nuevo documento", ".md"));
+
+            foreach (var tpl in FileOps.GetInstalledShellNewTemplates())
+            {
+                var t = tpl;
+                addNew(t.Label, () => FileOps.NewFile(current, t.BaseName, t.Ext, null, t.Data, t.TemplatePath));
+            }
+
+            addNew("Documento de texto enriquecido (.rtf)", () => FileOps.NewFile(current, "Nuevo documento RTF", ".rtf", @"{\rtf1}"));
+            addNew("Carpeta comprimida (en zip) (.zip)", () => FileOps.NewZipFile(current));
+            nuevo.DropDownItems.Add(new ToolStripSeparator());
+
+            addNew("Script de PowerShell (.ps1)", () => FileOps.NewFile(current, "Nuevo script", ".ps1"));
+            addNew("Archivo por lotes (.bat)", () => FileOps.NewFile(current, "Nuevo script", ".bat", "@echo off\r\n"));
+            addNew("Archivo JSON (.json)", () => FileOps.NewFile(current, "datos", ".json", "{\r\n  \r\n}\r\n"));
+            addNew("Página HTML (.html)", () => FileOps.NewFile(current, "index", ".html", "<!DOCTYPE html>\r\n<html lang=\"es\">\r\n<head>\r\n  <meta charset=\"UTF-8\">\r\n  <title>Documento</title>\r\n</head>\r\n<body>\r\n  \r\n</body>\r\n</html>\r\n"));
+            addNew("Script de Python (.py)", () => FileOps.NewFile(current, "script", ".py"));
+
+            return nuevo;
+        }
+
         void AfterRename(object o, LabelEditEventArgs e)
-        { renaming = false;
+        {
+            renaming = false;
             if (e.Label == null || e.Label.Trim() == "") { e.CancelEdit = true; return; }
             string p = (string)list.Items[e.Item].Tag;
-            if (!FileOps.Rename(Handle, p, e.Label.Trim())) { e.CancelEdit = true; return; }
-            string np = Path.Combine(Path.GetDirectoryName(p.TrimEnd('\\')), e.Label.Trim());
+            string newName = e.Label.Trim();
+            string oldExt = Path.GetExtension(p);
+            if (!Directory.Exists(p) && !string.IsNullOrEmpty(oldExt) && string.IsNullOrEmpty(Path.GetExtension(newName)))
+                newName += oldExt;
+            if (string.Equals(newName, Path.GetFileName(p.TrimEnd('\\')), StringComparison.Ordinal))
+            {
+                e.CancelEdit = true;
+                return;
+            }
+            if (!FileOps.Rename(Handle, p, newName)) { e.CancelEdit = true; return; }
+            string np = Path.Combine(Path.GetDirectoryName(p.TrimEnd('\\')), newName);
             list.Items[e.Item].Tag = np;
             int idx = allEntries.IndexOf(p); if (idx >= 0) allEntries[idx] = np;
+            if (newName != e.Label)
+            {
+                e.CancelEdit = true;
+                list.Items[e.Item].Text = newName;
+            }
         }
 
         void SetView(View v)
@@ -533,8 +766,29 @@ namespace MacDock
         }
 
         // ---------------- menu contextual ----------------
+        ShellMenu activeShellMenu;
+        static readonly HashSet<string> SkipItemVerbs = new HashSet<string>(StringComparer.CurrentCultureIgnoreCase)
+        {
+            "Abrir", "Open", "Cortar", "Cut", "Copiar", "Copy", "Eliminar", "Delete",
+            "Cambiar nombre", "Rename", "Propiedades", "Properties"
+        };
+        static readonly HashSet<string> SkipFolderBgVerbs = new HashSet<string>(StringComparer.CurrentCultureIgnoreCase)
+        {
+            "Ver", "View", "Ordenar por", "Sort by", "Agrupar por", "Group by",
+            "Actualizar", "Refresh", "Nuevo", "New", "Pegar", "Paste",
+            "Pegar acceso directo", "Paste shortcut", "Propiedades", "Properties"
+        };
+
+        void ScheduleDelayedReload()
+        {
+            var t = new System.Windows.Forms.Timer { Interval = 450 };
+            t.Tick += (o, e) => { t.Stop(); t.Dispose(); if (!IsDisposed && !renaming) Reload(); };
+            t.Start();
+        }
+
         void ShowContext(ListViewItem item, Point pt)
         {
+            if (activeShellMenu != null) { activeShellMenu.Dispose(); activeShellMenu = null; }
             var m = MenuStyle.New(light);
             Action<string, Action> add = (t, a) => { var mi = new ToolStripMenuItem(t); mi.Click += (o, e) => { try { a(); } catch (Exception ex) { Program.Log(ex); } }; m.Items.Add(mi); };
             if (item != null)
@@ -550,27 +804,59 @@ namespace MacDock
                 add("Cortar", () => FileOps.ToClipboard(sel, true));
                 add("Copiar ruta", () => Clipboard.SetText(string.Join("\r\n", sel.ToArray())));
                 add("Renombrar", () => item.BeginEdit());
-                m.Items.Add(new ToolStripSeparator());
                 add("Mover a la papelera", () => { if (FileOps.Recycle(Handle, sel)) Reload(); });
                 m.Items.Add(new ToolStripSeparator());
+                m.Items.Add(BuildNewSubmenu());
+                if (Clipboard.ContainsFileDropList()) add("Pegar en esta carpeta", () => { FileOps.Paste(Handle, current); Reload(); });
+
+                // Opciones reales del menú contextual de Windows (WinRAR, 7-Zip, Enviar a, Abrir con Code, Git, Defender...)
+                m.Items.Add(new ToolStripSeparator());
+                var sm = new ShellMenu();
+                if (sm.AppendForItems(sel, m.Items, Handle, current, ScheduleDelayedReload, SkipItemVerbs))
+                    activeShellMenu = sm;
+                else
+                    sm.Dispose();
+
+                if (!(m.Items[m.Items.Count - 1] is ToolStripSeparator)) m.Items.Add(new ToolStripSeparator());
                 add("Mostrar en el Explorador", () => FileOps.ShowInExplorer(p));
                 add("Propiedades", () => FileOps.Properties(p));
             }
             else
             {
+                m.Items.Add(BuildNewSubmenu());
                 add("Nueva carpeta", NewFolder);
+                if (Clipboard.ContainsFileDropList()) add("Pegar", () => { FileOps.Paste(Handle, current); Reload(); });
+                m.Items.Add(new ToolStripSeparator());
+
+                var viewItem = new ToolStripMenuItem("Ver");
+                var vDet = new ToolStripMenuItem("Detalles (Lista)") { Checked = list.View == View.Details };
+                vDet.Click += (o, e) => SetView(View.Details);
+                var vIco = new ToolStripMenuItem("Iconos grandes") { Checked = list.View == View.LargeIcon };
+                vIco.Click += (o, e) => SetView(View.LargeIcon);
+                viewItem.DropDownItems.Add(vDet);
+                viewItem.DropDownItems.Add(vIco);
+                m.Items.Add(viewItem);
+
                 var sortItem = new ToolStripMenuItem("Ordenar por");
                 for (int i = 0; i < SortNames.Length; i++) { int col = i; var si = new ToolStripMenuItem(SortNames[i]) { Checked = sortCol == i }; si.Click += (o, e) => SetSort(col, col == 1 || col == 3); sortItem.DropDownItems.Add(si); }
                 sortItem.DropDownItems.Add(new ToolStripSeparator());
                 var ascI = new ToolStripMenuItem("Ascendente") { Checked = !sortDesc }; ascI.Click += (o, e) => SetSort(sortCol, false); sortItem.DropDownItems.Add(ascI);
                 var desI = new ToolStripMenuItem("Descendente") { Checked = sortDesc }; desI.Click += (o, e) => SetSort(sortCol, true); sortItem.DropDownItems.Add(desI);
                 m.Items.Add(sortItem);
-                if (Clipboard.ContainsFileDropList()) add("Pegar", () => { FileOps.Paste(Handle, current); Reload(); });
-                m.Items.Add(new ToolStripSeparator());
-                add(list.View == View.LargeIcon ? "Ver como lista" : "Ver como iconos", () => SetView(list.View == View.LargeIcon ? View.Details : View.LargeIcon));
                 add("Actualizar", Reload);
-                add("Abrir esta carpeta en el Explorador", () => Process.Start("explorer.exe", "\"" + current + "\""));
+                m.Items.Add(new ToolStripSeparator());
+
                 add("Abrir terminal aquí", () => Process.Start(new ProcessStartInfo("powershell.exe") { WorkingDirectory = current, UseShellExecute = true }));
+                add("Abrir esta carpeta en el Explorador", () => Process.Start("explorer.exe", "\"" + current + "\""));
+
+                // Opciones reales de Windows para el fondo de la carpeta (Abrir con Code, Git Bash Here, Terminal, etc.)
+                var sm = new ShellMenu();
+                if (sm.AppendForFolderBackground(current, m.Items, Handle, ScheduleDelayedReload, SkipFolderBgVerbs))
+                    activeShellMenu = sm;
+                else
+                    sm.Dispose();
+
+                if (!(m.Items[m.Items.Count - 1] is ToolStripSeparator)) m.Items.Add(new ToolStripSeparator());
                 add("Propiedades de la carpeta", () => FileOps.Properties(current));
             }
             m.Show(list, pt);
@@ -603,22 +889,47 @@ namespace MacDock
                     favs.Add(new KeyValuePair<string, string>(Path.GetFileName(p.TrimEnd('\\')), p));
                     if (favs.Count > 14) break;
                 }
-                Marshal.ReleaseComObject(sh);
             }
             catch { }
             foreach (var f in favs) if (Directory.Exists(f.Value)) sideItems.Add(new SideItem { Title = f.Key, Path = f.Value });
             sideItems.Add(new SideItem { Title = "Ubicaciones", Header = true });
-            foreach (var d in DriveInfo.GetDrives().Where(x => x.IsReady && (x.DriveType == DriveType.Fixed || x.DriveType == DriveType.Removable || x.DriveType == DriveType.Network)))
-            {
-                string label = ""; try { label = d.VolumeLabel; } catch { }
-                sideItems.Add(new SideItem { Title = (label == "" ? "Disco local" : label) + " (" + d.Name.TrimEnd('\\') + ")", Path = d.RootDirectory.FullName });
-            }
-            sideItems.Add(new SideItem { Title = "Papelera", Path = "shell:RecycleBinFolder" });
+            // Las unidades se revisan en segundo plano: DriveInfo.IsReady puede tardar varios segundos con una unidad de red
+            // desconectada o un lector de tarjetas vacio, y antes congelaba el Finder al abrirlo.
+            var trash = new SideItem { Title = "Papelera", Path = "shell:RecycleBinFolder" };
+            sideItems.Add(trash);
+            var iconTargets = sideItems.Where(i => !i.Header).ToList();
             var th = new Thread(() =>
             {
-                foreach (var it in sideItems.ToList())
+                var drives = new List<SideItem>();
+                try
                 {
-                    if (it.Header || IsDisposed) continue;
+                    foreach (var d in DriveInfo.GetDrives())
+                    {
+                        if (IsDisposed) return;
+                        if (d.DriveType != DriveType.Fixed && d.DriveType != DriveType.Removable && d.DriveType != DriveType.Network) continue;
+                        bool ready = false; try { ready = d.IsReady; } catch { }
+                        if (!ready) continue;
+                        string label = ""; try { label = d.VolumeLabel; } catch { }
+                        drives.Add(new SideItem { Title = (label == "" ? "Disco local" : label) + " (" + d.Name.TrimEnd('\\') + ")", Path = d.RootDirectory.FullName });
+                    }
+                }
+                catch { }
+                for (int w = 0; w < 150 && !IsHandleCreated && !IsDisposed; w++) Thread.Sleep(20); // por si la ventana aun no existe
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        if (IsDisposed) return;
+                        int at = sideItems.IndexOf(trash);
+                        if (at < 0) return; // la barra lateral se reconstruyo mientras tanto
+                        sideItems.InsertRange(at, drives);
+                        sideBar.Invalidate();
+                    }));
+                }
+                catch { return; }
+                foreach (var it in iconTargets.Concat(drives))
+                {
+                    if (IsDisposed) return;
                     it.Icon = it.Path.StartsWith("shell:") ? Shell.GetIcon("::{645FF040-5081-101B-9F08-00AA002F954E}", 32, 4) : Shell.GetIcon(it.Path, 32, 4);
                 }
                 try { BeginInvoke(new Action(() => sideBar.Invalidate())); } catch { }
