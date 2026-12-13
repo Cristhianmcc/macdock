@@ -111,7 +111,9 @@ namespace MacDock
         public TimeSpan DarkFrom = new TimeSpan(18, 30, 0);
         public bool HideTaskbar = true;
         public bool Magnify = true;
-        public bool LightMode = false;   // modo ligero: apaga lo que mas trabajo le da a la compu (sin perder tus ajustes)
+        public bool LightMode = false;
+        public bool UniformIcons = true;   // iconos parejos como en Mac (los viejos van sobre una placa redondeada)
+        public bool GameBoost = true;      // al jugar: el juego primero y las apps de fondo en modo eficiencia   // modo ligero: apaga lo que mas trabajo le da a la compu (sin perder tus ajustes)
         string path;
 
         public Config(string p)
@@ -129,6 +131,8 @@ namespace MacDock
                 else if (k == "hidetaskbar") HideTaskbar = v == "1";
                 else if (k == "magnify") Magnify = v == "1";
                 else if (k == "lightmode") LightMode = v == "1";
+                else if (k == "uniformicons") UniformIcons = v == "1";
+                else if (k == "gameboost") GameBoost = v == "1";
                 else if (k == "autohide") AutoHide = v == "1";
                 else if (k == "autorefresh") AutoRefresh = v == "1";
                 else if (k == "appnap") AppNap = v == "1";
@@ -170,6 +174,8 @@ namespace MacDock
                     "Magnification=" + Magnification.ToString(System.Globalization.CultureInfo.InvariantCulture) + "\r\n" +
                     "Magnify=" + (Magnify ? 1 : 0) + "\r\n" +
                     "LightMode=" + (LightMode ? 1 : 0) + "\r\n" +
+                    "UniformIcons=" + (UniformIcons ? 1 : 0) + "\r\n" +
+                    "GameBoost=" + (GameBoost ? 1 : 0) + "\r\n" +
                     "AutoHide=" + (AutoHide ? 1 : 0) + "\r\n" +
                     "AutoRefresh=" + (AutoRefresh ? 1 : 0) + "\r\n" +
                     "AppNap=" + (AppNap ? 1 : 0) + "\r\n" +
@@ -237,6 +243,7 @@ namespace MacDock
         int hoverIdx = -1;
         bool hiddenFull = false, light = false, restored = false, appBarOn = false, trashFull = false;
         bool savedAutoHide = false, haveSavedState = false;
+        static string TaskbarStateFile { get { return Path.Combine(Program.DataDir, "barra-original.txt"); } }
         string lastClock = "";
         DateTime idleSince = DateTime.MaxValue;
         int appBarMsg, taskbarCreatedMsg;
@@ -401,7 +408,7 @@ namespace MacDock
         {
             try
             {
-                if (fullApp && cfg.GamingMode)
+                if (fullApp)
                 {
                     if (spaceHotKeyOn) { UnregisterHotKey(Handle, 8); spaceHotKeyOn = false; }
                     if (switcherKeysOn && !AppSwitcher.IsOpen) SetSwitcherKeys(false);   // en juegos, Alt + Tab vuelve a ser el de Windows
@@ -736,7 +743,7 @@ namespace MacDock
                 IntPtr h = N.GetForegroundWindow();
                 if (h == IntPtr.Zero || N.IsIconic(h)) return;
                 uint pid; N.GetWindowThreadProcessId(h, out pid);
-                if (pid == myPid || FullscreenApp.IsIgnoredOverlayProcess(pid)) return;
+                if (pid == myPid || FullscreenApp.IsIgnoredOverlayProcess(pid) || GameDetect.IsGamePid(pid)) return;   // a un juego nunca se le mueve
                 string cls = N.ClassOf(h);
                 if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" ||
                     cls == "Windows.UI.Core.CoreWindow" || cls == "XamlExplorerHostIslandWindow" || cls == "ScreenClippingWindow" ||
@@ -1045,6 +1052,7 @@ namespace MacDock
             Bitmap b;
             if (iconCache.TryGetValue(parsingName, out b)) return b;
             b = Shell.GetIcon(parsingName, IconPx);
+            if (cfg.UniformIcons && b != null) { var nb = IconStyle.MacLike(b); if (nb != b) { b.Dispose(); b = nb; } }
             iconCache[parsingName] = b;
             return b;
         }
@@ -1819,7 +1827,17 @@ namespace MacDock
             addMode("Forzar modo Laptop (Batería y Eficiencia)", 2);
             opts.DropDownItems.Add(modeMenu);
 
-            addOpt("Modo Gaming / Render 0% CPU (pantalla completa y sin bordes)", cfg.GamingMode, () => { cfg.GamingMode = !cfg.GamingMode; cfg.Save(); });
+            addOpt("Al jugar o en pantalla completa: MacDock se detiene (0% CPU)", cfg.GamingMode, () => { cfg.GamingMode = !cfg.GamingMode; cfg.Save(); });
+            addOpt("Modo juego: el juego primero y las apps de fondo en eficiencia", cfg.GameBoost, () =>
+            {
+                cfg.GameBoost = !cfg.GameBoost; cfg.Save();
+                if (!cfg.GameBoost) GameState.Unboost(nap);
+            });
+            {
+                var mg = new ToolStripMenuItem("Mis juegos (si alguno no se reconoce solo)…");
+                mg.Click += (o, e) => { try { GameDetect.IsGamePath("x"); Process.Start("notepad.exe", "\"" + Path.Combine(Program.DataDir, "juegos.txt") + "\""); } catch (Exception ex) { Program.Log(ex); } };
+                opts.DropDownItems.Add(mg);
+            }
             opts.DropDownItems.Add(new ToolStripSeparator());
 
             {
@@ -1829,6 +1847,11 @@ namespace MacDock
                 opts.DropDownItems.Add(lm);
                 opts.DropDownItems.Add(new ToolStripSeparator());
             }
+            addOpt("Iconos parejos como en Mac", cfg.UniformIcons, () =>
+            {
+                cfg.UniformIcons = !cfg.UniformIcons; cfg.Save();
+                iconCache.Clear(); transient.Clear(); BuildItems(); RefreshRunning(); Relayout();
+            });
             addOpt("Efecto lupa", cfg.Magnify, () => { cfg.Magnify = !cfg.Magnify; cfg.Save(); Relayout(); });
             addOpt("Vista previa de ventanas al pasar el mouse", cfg.WindowPreviews, () => { cfg.WindowPreviews = !cfg.WindowPreviews; cfg.Save(); if (!cfg.WindowPreviews) ClosePreview(); });
             addOpt("Soporte multi-monitor (dock y barra superior)", cfg.MultiMonitor, () =>
@@ -1998,7 +2021,24 @@ namespace MacDock
                 var abd = new N.APPBARDATA(); abd.cbSize = Marshal.SizeOf(typeof(N.APPBARDATA));
                 abd.hWnd = mainTray;
                 int state = (int)N.SHAppBarMessage(4, ref abd);
-                if (!haveSavedState) { savedAutoHide = (state & 1) != 0; haveSavedState = true; }
+                if (!haveSavedState)
+                {
+                    // Como estaba la barra ANTES de MacDock. Se guarda en un archivo: si MacDock se cerro de golpe
+                    // (una actualizacion, un error), la barra se quedaba en "ocultar" y la siguiente vez se tomaba eso como lo tuyo.
+                    try
+                    {
+                        if (File.Exists(TaskbarStateFile)) savedAutoHide = File.ReadAllText(TaskbarStateFile).Trim() == "1";
+                        else
+                        {
+                            // Primera vez con esta version: si la barra ya esta en "ocultar", casi siempre fue una version anterior
+                            // de MacDock que no la regreso. Se toma que antes estaba normal (visible).
+                            savedAutoHide = false;
+                            Directory.CreateDirectory(Program.DataDir); File.WriteAllText(TaskbarStateFile, "0");
+                        }
+                    }
+                    catch { savedAutoHide = (state & 1) != 0; }
+                    haveSavedState = true;
+                }
                 if ((state & 1) == 0) { abd.lParam = new IntPtr(state | 1); N.SHAppBarMessage(10, ref abd); }
             }
             HideTaskbarIfShown();
@@ -2120,12 +2160,45 @@ namespace MacDock
 
         void CheckFullscreen()
         {
-            bool full = FullscreenApp.Active(Handle, cfg.MultiMonitor ? curScreen : Screen.PrimaryScreen);
+            IntPtr fg = N.GetForegroundWindow();
+            bool game = GameDetect.IsGameWindow(fg);
+            bool full = game || FullscreenApp.Active(Handle, cfg.MultiMonitor ? curScreen : Screen.PrimaryScreen);
             if (bar != null) bar.CheckFullscreenState();
-            if (full == fullApp) return;
+            if (full == fullApp)
+            {
+                // ya jugando: si cambiaste de juego o regresaste a el, que siga teniendo prioridad
+                if (full && game && cfg.GameBoost && !GameState.Boosted) BoostGame(fg);
+                return;
+            }
             fullApp = full;
             if (macBtns != null) macBtns.SetPaused(full);
             global::MacDock.Widgets.SetPaused(full);
+            GameState.SetQuiet(full);
+            if (full)
+            {
+                // atajos de MacDock fuera: el juego recibe Alt+Espacio, Alt+Shift+Espacio, etc.
+                UnregisterHotKey(Handle, 7); SetLaunchpadKey(false);
+                if (game && cfg.GameBoost) BoostGame(fg);
+            }
+            else
+            {
+                if (cfg.SpotlightKey) RegisterHotKey(Handle, 7, 0x0001 | 0x4000, 0x20);
+                if (cfg.Launchpad) SetLaunchpadKey(true);
+                GameState.Unboost(nap);
+            }
+        }
+
+        void BoostGame(IntPtr fg)
+        {
+            try
+            {
+                uint pid; N.GetWindowThreadProcessId(fg, out pid);
+                string exe = N.ProcessPath(pid);
+                var bg = new List<string>();
+                foreach (var e in windowExes) if (!string.Equals(e, exe, StringComparison.OrdinalIgnoreCase) && !GameDetect.IsGamePath(e)) bg.Add(e);
+                GameState.Boost(pid, nap, bg, exe);
+            }
+            catch (Exception ex) { Program.Log(ex); }
         }
 
         float SlidePx { get { return slide * (BottomM + BarH + 8 * s); } }
@@ -2266,6 +2339,7 @@ namespace MacDock
             restored = true;
             try { slow.Stop(); fast.Stop(); edge.Stop(); } catch { }
             if (loweredRefresh) RestoreRefresh();
+            try { GameState.Unboost(nap); } catch { }
             try { nap.WakeAll(); } catch { }
             try { StopMacFeatures(); } catch { }
             try { if (bar != null) { bar.Close(); bar = null; } } catch { }
@@ -2280,6 +2354,7 @@ namespace MacDock
                     int state = (int)N.SHAppBarMessage(4, ref abd);
                     abd.lParam = new IntPtr(state & ~1); N.SHAppBarMessage(10, ref abd);
                 }
+                try { File.Delete(TaskbarStateFile); } catch { }   // ya quedo como estaba
             }
             catch { }
             try { foreach (var t in Trays()) N.ShowWindow(t, 5); } catch { }

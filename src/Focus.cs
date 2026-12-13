@@ -236,6 +236,7 @@ namespace MacDock
 
         public static void Show(string title, string text)
         {
+            if (GameState.Defer(title, text)) return;   // jugando o en pantalla completa: el aviso espera a que termines
             try
             {
                 if (current != null && !current.IsDisposed) current.Close();

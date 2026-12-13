@@ -86,6 +86,15 @@ Incluye además un **menú de ajustes** (un script de PowerShell) que cambia la 
 - **Música**: qué está sonando (Spotify, YouTube Music en el navegador, Apple Music, VLC…) con portada y controles, usando la API oficial de Windows. El Centro de Control usa lo mismo.
 - **Concentración (Pomodoro)**: concentración, descanso y descanso largo, aviso al terminar cada fase y, si quieres, "No molestar" mientras te concentras. Clic en el widget para abrir su ventana: tiempos y rondas a tu gusto, **lista de tareas** (cada concentración terminada le suma un pomodoro a la tarea elegida) y cuántos llevas hoy.
 
+### 🎮 Modo juego (como el de macOS)
+- MacDock reconoce los juegos (Steam, Epic, Riot, Xbox, GOG, EA, Ubisoft, Roblox, Minecraft…) aunque no estén en pantalla completa, y nunca les pone nada encima ni los mueve: ya no te sacan del juego.
+- Mientras juegas o ves algo a pantalla completa: el dock, la barra y los widgets se detienen, los atajos de MacDock se apagan (el juego recibe sus teclas) y los avisos (concentración, alarmas) esperan a que termines.
+- **El juego primero** (opción, prendida): el juego recibe un poco más de prioridad, con cargador se usa el plan de alto rendimiento si tu compu lo tiene, y las apps de fondo con ventana (navegadores, WhatsApp…) pasan a modo eficiencia. La música y las llamadas no se tocan. Al salir del juego, todo regresa como estaba.
+- **Mis juegos…**: si alguno no se reconoce solo, agrega el nombre de su programa.
+
+### 🧩 Iconos parejos como en Mac
+- Todos los iconos del dock ocupan el mismo espacio, y los de programas viejos (sin icono grande) van sobre una placa redondeada clara, como hace macOS.
+
 ### 🪶 Modo ligero
 - Menú del dock → Opciones del dock → **Modo ligero (para compus lentas)**: apaga el efecto lupa, los saltos de los iconos, las vistas previas de ventanas, los widgets y los botones de Mac. Tus ajustes no se pierden: al apagarlo todo regresa como estaba.
 

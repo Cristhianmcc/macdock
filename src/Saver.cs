@@ -70,6 +70,7 @@ namespace MacDock
             {
                 if (string.IsNullOrEmpty(exe)) continue;
                 if (NeverNap.Contains(Path.GetFileName(exe))) continue;
+                if (GameDetect.IsGamePath(exe)) continue;   // a un juego nunca se le baja la velocidad
                 if (string.Equals(exe, fgExe, StringComparison.OrdinalIgnoreCase)) continue;
                 if (audibleExes.Contains(exe)) continue;
                 targets.Add(exe);

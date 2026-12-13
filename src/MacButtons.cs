@@ -257,6 +257,7 @@ namespace MacDock
             int cloaked; if (DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked != 0) return false;
             string c = N.ClassOf(h);
             if (c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" || c == "Windows.UI.Core.CoreWindow" || c == "XamlExplorerHostIslandWindow" || c == "#32770") return false;
+            if (GameDetect.IsGamePid(pid)) return false;   // a los juegos nunca se les pone nada encima (los sacaba de pantalla completa)
             return true;
         }
 
@@ -344,7 +345,9 @@ namespace MacDock
                 isActive = activeWin;
                 N.RECT fr; if (DwmGetWindowAttribute(h, 9, out fr, 16) != 0) N.GetWindowRect(h, out fr);
                 var scr = Screen.FromHandle(h);
-                if (!N.IsZoomed(h) && fr.left <= scr.Bounds.Left && fr.top <= scr.Bounds.Top && fr.right >= scr.Bounds.Right && fr.bottom >= scr.Bounds.Bottom && (N.GetWindowLong(h, -16) & 0x00C00000) != 0x00C00000) { Hide2(); return; }
+                // ocupa todo el monitor sin estar maximizada = pantalla completa (juego o video): nada encima
+                if (!N.IsZoomed(h) && fr.left <= scr.Bounds.Left + 2 && fr.top <= scr.Bounds.Top + 2 && fr.right >= scr.Bounds.Right - 2 && fr.bottom >= scr.Bounds.Bottom - 2) { Hide2(); return; }
+                if (GameState.Quiet && h == N.GetForegroundWindow()) { Hide2(); return; }
                 float dpi = 1f; try { dpi = N.GetDpiForWindow(h) / 96f; } catch { }
                 s = dpi;
                 N.RECT cb, wr; N.GetWindowRect(h, out wr);
