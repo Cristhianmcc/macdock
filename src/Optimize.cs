@@ -112,6 +112,118 @@ namespace MacDock
         }
     }
 
+    // Limpieza de archivos temporales (los usa "Optimizar" y la limpieza semanal automatica)
+    static class Cleaner
+    {
+        public static IEnumerable<string> TempDirs()
+        {
+            yield return System.IO.Path.GetTempPath();
+            yield return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp");
+        }
+
+        public static long DirSize(string dir, int depth)
+        {
+            long t = 0;
+            if (depth > 6) return 0;
+            try { foreach (var f in Directory.GetFiles(dir)) try { t += new FileInfo(f).Length; } catch { } } catch { }
+            try { foreach (var d in Directory.GetDirectories(dir)) t += DirSize(d, depth + 1); } catch { }
+            return t;
+        }
+
+        // borra lo que tenga mas de cierto tiempo; lo que este en uso se salta solo
+        public static long CleanDir(string dir, DateTime olderThan)
+        {
+            long freed = 0;
+            try
+            {
+                foreach (var f in Directory.GetFiles(dir))
+                    try { var fi = new FileInfo(f); if (fi.LastWriteTime < olderThan) { long l = fi.Length; fi.Attributes = FileAttributes.Normal; fi.Delete(); freed += l; } } catch { }
+                foreach (var d in Directory.GetDirectories(dir))
+                {
+                    freed += CleanDir(d, olderThan);
+                    try { if (!Directory.EnumerateFileSystemEntries(d).Any() && Directory.GetLastWriteTime(d) < olderThan) Directory.Delete(d); } catch { }
+                }
+            }
+            catch { }
+            return freed;
+        }
+
+        public static string Size(long b)
+        {
+            if (b >= 1L << 30) return (b / (double)(1L << 30)).ToString("0.0") + " GB";
+            if (b >= 1L << 20) return (b >> 20) + " MB";
+            return Math.Max(0, b >> 10) + " KB";
+        }
+    }
+
+    // Vigilante: cada 30 s mira el procesador. Si una app de fondo se queda gastando mucho por varios minutos
+    // (como WhatsApp atorado), te avisa; con un clic se abre "Optimizar" para cerrarla. Una vez por app cada hora.
+    // Y una vez por semana limpia solo los archivos temporales viejos.
+    static class Watchdog
+    {
+        static readonly Dictionary<string, int> strikes = new Dictionary<string, int>();
+        static readonly Dictionary<string, DateTime> warned = new Dictionary<string, DateTime>();
+        static DateTime nextHog = DateTime.MinValue, nextClean = DateTime.MinValue;
+        static bool busy;
+        const double Hot = 0.20;      // 20% del procesador
+        const int Samples = 4;        // 4 revisiones seguidas (unos 2 minutos)
+
+        static string CleanFile { get { return System.IO.Path.Combine(Program.DataDir, "ultima-limpieza.txt"); } }
+
+        public static void Tick(bool hogAlerts, bool weeklyClean, Action openOptimize)
+        {
+            var now = DateTime.Now;
+            if (hogAlerts && now >= nextHog && !busy && !GameState.Quiet)
+            {
+                nextHog = now.AddSeconds(30); busy = true;
+                IntPtr fg = N.GetForegroundWindow(); uint fgPid = 0; N.GetWindowThreadProcessId(fg, out fgPid);
+                var ui = SynchronizationContext.Current;
+                ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    string alert = null; int pct = 0;
+                    try
+                    {
+                        var snap = MemReader.Read();
+                        var seen = new HashSet<string>();
+                        foreach (var a in snap.Apps)
+                        {
+                            if (a.IsSystem || a.Procs.Any(p => p.Pid == fgPid) || a.Procs.Any(p => GameDetect.IsGamePid((uint)p.Pid))) continue;   // la que estas usando o un juego: no
+                            seen.Add(a.Key);
+                            int n; strikes.TryGetValue(a.Key, out n);
+                            n = a.Cpu >= Hot ? n + 1 : 0; strikes[a.Key] = n;
+                            DateTime w;
+                            if (n >= Samples && (!warned.TryGetValue(a.Key, out w) || now - w > TimeSpan.FromHours(1)) && alert == null)
+                            { alert = a.Name; pct = (int)(a.Cpu * 100); warned[a.Key] = now; strikes[a.Key] = 0; }
+                        }
+                        foreach (var k in strikes.Keys.Where(k => !seen.Contains(k)).ToList()) strikes.Remove(k);
+                    }
+                    catch { }
+                    busy = false;
+                    if (alert != null && ui != null)
+                        ui.Post(o => Banner.Show(alert + " está gastando mucho", "Lleva rato usando " + pct + "% del procesador sin que la uses. Clic para revisarla.", openOptimize), null);
+                });
+            }
+            if (weeklyClean && now >= nextClean)
+            {
+                nextClean = now.AddHours(6);
+                DateTime last = DateTime.MinValue;
+                try { if (File.Exists(CleanFile)) last = new DateTime(long.Parse(File.ReadAllText(CleanFile).Trim())); } catch { }
+                if (now - last > TimeSpan.FromDays(7))
+                {
+                    try { Directory.CreateDirectory(Program.DataDir); File.WriteAllText(CleanFile, now.Ticks.ToString()); } catch { }
+                    var ui = SynchronizationContext.Current;
+                    ThreadPool.QueueUserWorkItem(_ =>
+                    {
+                        long freed = 0; var limit = DateTime.Now.AddDays(-3);   // solo lo de mas de 3 dias
+                        foreach (var d in Cleaner.TempDirs()) freed += Cleaner.CleanDir(d, limit);
+                        if (freed > 50L * (1L << 20) && ui != null)
+                            ui.Post(o => Banner.Show("Limpieza semanal", "Se borraron " + Cleaner.Size(freed) + " de archivos temporales viejos."), null);
+                    });
+                }
+            }
+        }
+    }
+
     // Ventana "Optimizar": revisa de un vistazo lo que mas pesa en la compu y lo arregla con un clic.
     class OptimizeWindow : MacWindow
     {
@@ -269,30 +381,14 @@ namespace MacDock
         }
 
         // ---------- temporales ----------
-        static IEnumerable<string> TempDirs()
-        {
-            yield return System.IO.Path.GetTempPath();
-            string win = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp");
-            yield return win;
-        }
-
         void MeasureTemp()
         {
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 long total = 0;
-                foreach (var d in TempDirs()) total += DirSize(d, 0);
+                foreach (var d in Cleaner.TempDirs()) total += Cleaner.DirSize(d, 0);
                 try { BeginInvoke(new Action(() => { tempBytes = total; Analyze(); })); } catch { }
             });
-        }
-
-        static long DirSize(string dir, int depth)
-        {
-            long t = 0;
-            if (depth > 6) return 0;
-            try { foreach (var f in Directory.GetFiles(dir)) try { t += new FileInfo(f).Length; } catch { } } catch { }
-            try { foreach (var d in Directory.GetDirectories(dir)) t += DirSize(d, depth + 1); } catch { }
-            return t;
         }
 
         void CleanTemp()
@@ -304,26 +400,9 @@ namespace MacDock
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 long freed = 0; var limit = DateTime.Now.AddDays(-1);
-                foreach (var d in TempDirs()) freed += CleanDir(d, limit, true);
+                foreach (var d in Cleaner.TempDirs()) freed += Cleaner.CleanDir(d, limit);
                 try { BeginInvoke(new Action(() => { cleaning = false; note = "Listo: se liberaron " + Size(freed) + "."; MeasureTemp(); })); } catch { }
             });
-        }
-
-        static long CleanDir(string dir, DateTime olderThan, bool top)
-        {
-            long freed = 0;
-            try
-            {
-                foreach (var f in Directory.GetFiles(dir))
-                    try { var fi = new FileInfo(f); if (fi.LastWriteTime < olderThan) { long l = fi.Length; fi.Attributes = FileAttributes.Normal; fi.Delete(); freed += l; } } catch { }
-                foreach (var d in Directory.GetDirectories(dir))
-                {
-                    freed += CleanDir(d, olderThan, false);
-                    try { if (!Directory.EnumerateFileSystemEntries(d).Any() && Directory.GetLastWriteTime(d) < olderThan) Directory.Delete(d); } catch { }
-                }
-            }
-            catch { }
-            return freed;
         }
 
         // ---------- dibujo ----------

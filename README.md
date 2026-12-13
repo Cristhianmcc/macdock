@@ -88,6 +88,8 @@ Incluye además un **menú de ajustes** (un script de PowerShell) que cambia la 
 
 ### 🩺 Optimizar la compu
 - Menú del dock → **Optimizar la compu…**: revisa de un vistazo el modo de energía, las apps que arrancan solas (las apagas con un interruptor), el espacio en disco, apps que se quedan gastando procesador, la memoria, los archivos temporales (se limpian con un clic) y cuánto tiempo lleva prendida la compu. Nada se borra ni se cambia sin preguntarte.
+- **Aviso de app glotona** (opción, prendida): si una app de fondo se queda gastando mucho procesador por un par de minutos, te avisa; con un clic abres "Optimizar" para cerrarla.
+- **Limpieza semanal** (opción, prendida): una vez por semana borra solo los archivos temporales de más de 3 días.
 
 ### 🎮 Modo juego (como el de macOS)
 - MacDock reconoce los juegos (Steam, Epic, Riot, Xbox, GOG, EA, Ubisoft, Roblox, Minecraft…) aunque no estén en pantalla completa, y nunca les pone nada encima ni los mueve: ya no te sacan del juego.

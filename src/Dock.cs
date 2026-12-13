@@ -113,7 +113,9 @@ namespace MacDock
         public bool Magnify = true;
         public bool LightMode = false;
         public bool UniformIcons = true;   // iconos parejos como en Mac (los viejos van sobre una placa redondeada)
-        public bool GameBoost = true;      // al jugar: el juego primero y las apps de fondo en modo eficiencia   // modo ligero: apaga lo que mas trabajo le da a la compu (sin perder tus ajustes)
+        public bool GameBoost = true;      // al jugar: el juego primero y las apps de fondo en modo eficiencia
+        public bool HogAlerts = true;      // avisar si una app de fondo se queda gastando mucho procesador
+        public bool WeeklyClean = true;    // limpiar los archivos temporales viejos una vez por semana   // modo ligero: apaga lo que mas trabajo le da a la compu (sin perder tus ajustes)
         string path;
 
         public Config(string p)
@@ -133,6 +135,8 @@ namespace MacDock
                 else if (k == "lightmode") LightMode = v == "1";
                 else if (k == "uniformicons") UniformIcons = v == "1";
                 else if (k == "gameboost") GameBoost = v == "1";
+                else if (k == "hogalerts") HogAlerts = v == "1";
+                else if (k == "weeklyclean") WeeklyClean = v == "1";
                 else if (k == "autohide") AutoHide = v == "1";
                 else if (k == "autorefresh") AutoRefresh = v == "1";
                 else if (k == "appnap") AppNap = v == "1";
@@ -176,6 +180,8 @@ namespace MacDock
                     "LightMode=" + (LightMode ? 1 : 0) + "\r\n" +
                     "UniformIcons=" + (UniformIcons ? 1 : 0) + "\r\n" +
                     "GameBoost=" + (GameBoost ? 1 : 0) + "\r\n" +
+                    "HogAlerts=" + (HogAlerts ? 1 : 0) + "\r\n" +
+                    "WeeklyClean=" + (WeeklyClean ? 1 : 0) + "\r\n" +
                     "AutoHide=" + (AutoHide ? 1 : 0) + "\r\n" +
                     "AutoRefresh=" + (AutoRefresh ? 1 : 0) + "\r\n" +
                     "AppNap=" + (AppNap ? 1 : 0) + "\r\n" +
@@ -1280,6 +1286,7 @@ namespace MacDock
                 if (DateTime.Now >= refreshCheckAt) { refreshCheckAt = DateTime.Now.AddSeconds(5); ApplyRefresh(); }
                 if (DateTime.Now >= napAt) { napAt = DateTime.Now.AddSeconds(3); UpdateNap(); }
                 if (DateTime.Now >= lookAt) { lookAt = DateTime.Now.AddSeconds(30); UpdateLook(); }
+                Watchdog.Tick(cfg.HogAlerts, cfg.WeeklyClean, () => OptimizeWindow.Open(() => cfg.LightMode, on => SetLightMode(on)));
                 if (DateTime.Now >= trimAt)
                 {
                     trimAt = DateTime.Now.AddMinutes(1);
@@ -1886,6 +1893,8 @@ namespace MacDock
                 opts.DropDownItems.Add(lm);
                 opts.DropDownItems.Add(new ToolStripSeparator());
             }
+            addOpt("Avisarme si una app se queda gastando mucho", cfg.HogAlerts, () => { cfg.HogAlerts = !cfg.HogAlerts; cfg.Save(); });
+            addOpt("Limpiar archivos temporales viejos cada semana", cfg.WeeklyClean, () => { cfg.WeeklyClean = !cfg.WeeklyClean; cfg.Save(); });
             addOpt("Iconos parejos como en Mac", cfg.UniformIcons, () =>
             {
                 cfg.UniformIcons = !cfg.UniformIcons; cfg.Save();

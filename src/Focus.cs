@@ -248,13 +248,19 @@ namespace MacDock
         readonly string title, text; readonly bool light;
         readonly Timer life = new Timer { Interval = 7000 };
 
-        public static void Show(string title, string text)
+        Action onClick;
+        public static void Show(string title, string text) { Show(title, text, null); }
+
+        // onClick: que hacer si le das clic al aviso (si no, solo se cierra)
+        public static void Show(string title, string text, Action onClick)
         {
             if (GameState.Defer(title, text)) return;   // jugando o en pantalla completa: el aviso espera a que termines
             try
             {
                 if (current != null && !current.IsDisposed) current.Close();
                 current = new Banner(title, text);
+                current.onClick = onClick;
+                if (onClick != null) current.life.Interval = 12000;   // los que tienen accion se quedan un poco mas
                 current.Show();
             }
             catch (Exception ex) { Program.Log(ex); }
@@ -271,7 +277,7 @@ namespace MacDock
             int w = (int)(340 * s), h = (int)(72 * s);
             Bounds = new Rectangle(wa.Right - w - (int)(12 * s), wa.Top + (int)(10 * s), w, h);
             life.Tick += (o, e) => Close();
-            Click += (o, e) => Close();
+            Click += (o, e) => { var a = onClick; Close(); if (a != null) try { a(); } catch (Exception ex) { Program.Log(ex); } };
         }
 
         protected override bool ShowWithoutActivation { get { return true; } }

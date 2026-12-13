@@ -80,7 +80,11 @@ namespace MacDock
             { "MoUsoCoreWorker.exe", "Actualizaciones de Windows" }, { "Widgets.exe", "Widgets de Windows" }, { "WidgetService.exe", "Widgets de Windows" },
             { "audiodg.exe", "Sonido de Windows" }, { "spoolsv.exe", "Impresoras" } };
 
-        public static MemSnapshot Read()
+        static readonly object readLock = new object();
+        // se puede llamar desde el Monitor y desde el vigilante al mismo tiempo: uno a la vez
+        public static MemSnapshot Read() { lock (readLock) return ReadCore(); }
+
+        static MemSnapshot ReadCore()
         {
             var snap = new MemSnapshot();
             PERFORMANCE_INFORMATION pi;
