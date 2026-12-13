@@ -260,6 +260,8 @@ namespace MacDock
         // Modo claro/oscuro automatico y fondo dinamico (se revisa cada 30 s; no hace nada si no toca cambiar)
         DateTime lookAt = DateTime.MinValue;
         DateTime trimAt = DateTime.MinValue;   // cada minuto: soltar iconos guardados que no se usan
+        DateTime trashAt = DateTime.MinValue, deepTrimAt = DateTime.MinValue, runningAt = DateTime.MinValue; bool trashChecking;
+        long lastWinSig;
         void UpdateLook()
         {
             try
@@ -1168,6 +1170,14 @@ namespace MacDock
             reloadTimer.Stop(); reloadTimer.Start();
         }
 
+        // huella rapida de las ventanas abiertas (cuales y si estan visibles): si no cambio, no hay que revisar nada mas
+        long WindowSignature()
+        {
+            long sig = 17;
+            N.EnumWindows((h, l) => { if (N.IsWindowVisible(h)) sig = sig * 31 + h.ToInt64(); return true; }, IntPtr.Zero);
+            return sig;
+        }
+
         // ---------- running windows ----------
         void RefreshRunning()
         {
@@ -1277,9 +1287,18 @@ namespace MacDock
                 }
                 FixUnderMenuBar();
                 if (!hiddenFull && !fast.Enabled && mag > 0f && Cursor.Position != lastCursor) StartAnim();
-                RefreshRunning();
-                bool tf = N.RecycleBinFull();
-                if (tf != trashFull) { trashFull = tf; trashItem.Icon = TrashIcon() ?? trashItem.Icon; Render(); }
+                long sig = WindowSignature();
+                if (sig != lastWinSig || DateTime.Now >= runningAt) { lastWinSig = sig; runningAt = DateTime.Now.AddSeconds(5); RefreshRunning(); }   // solo si cambio algo
+                if (DateTime.Now >= trashAt && !trashChecking)
+                {
+                    // la papelera se revisa cada 15 s y en segundo plano: leerla toca el disco (en discos duros trababa el dock cada segundo)
+                    trashAt = DateTime.Now.AddSeconds(15); trashChecking = true;
+                    System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+                    {
+                        bool tf = false; try { tf = N.RecycleBinFull(); } catch { }
+                        try { BeginInvoke(new Action(() => { trashChecking = false; if (tf != trashFull) { trashFull = tf; trashItem.Icon = TrashIcon() ?? trashItem.Icon; Render(); } })); } catch { trashChecking = false; }
+                    });
+                }
                 var bst = BatteryGlyph.Read();
                 string clk = DateTime.Now.ToString("HH:mm") + (DeviceProfile.IsDesktop ? "D" : bst.Pct + "|" + bst.Plugged);
                 if (clk != lastClock) { lastClock = clk; if (!fast.Enabled) Render(); }
@@ -1288,7 +1307,11 @@ namespace MacDock
                     idleSince = DateTime.MaxValue;
                     if (canvas != null) { canvas.Dispose(); canvas = null; }
                     GC.Collect();
-                    N.SetProcessWorkingSetSize(N.GetCurrentProcess(), new IntPtr(-1), new IntPtr(-1));
+                    if (DateTime.Now >= deepTrimAt)   // exprimir la memoria a lo mucho cada 10 min (hacerlo seguido vuelve lento el siguiente uso)
+                    {
+                        deepTrimAt = DateTime.Now.AddMinutes(10);
+                        N.SetProcessWorkingSetSize(N.GetCurrentProcess(), new IntPtr(-1), new IntPtr(-1));
+                    }
                 }
             }
             catch (Exception ex) { Program.Log(ex); }
@@ -1306,7 +1329,22 @@ namespace MacDock
             return false;
         }
 
+        // En compus lentas la animacion se adapta sola: si dibujar cada cuadro tarda mucho, baja a 30 cuadros por segundo
+        // (se sigue viendo fluido y la compu no se traba).
+        readonly Stopwatch frameClock = new Stopwatch(); double frameMs = 0;
         void FastTick(object sender, EventArgs e)
+        {
+            frameClock.Restart();
+            try { FastTickCore(); }
+            finally
+            {
+                frameMs = frameMs * 0.85 + frameClock.Elapsed.TotalMilliseconds * 0.15;
+                int want = frameMs > 9 ? 33 : 15;
+                if (fast.Interval != want) fast.Interval = want;
+            }
+        }
+
+        void FastTickCore()
         {
             if (hiddenFull) { ClosePreview(); fast.Stop(); return; }
             bool sliding = slide != slideTarget;
@@ -2003,12 +2041,15 @@ namespace MacDock
         }
 
         // ---------- taskbar / appbar ----------
+        List<IntPtr> traysCache; DateTime traysAt = DateTime.MinValue;
         IEnumerable<IntPtr> Trays()
         {
+            if (traysCache != null && DateTime.Now < traysAt && traysCache.All(t => N.IsWindow(t))) return traysCache;
             var list = new List<IntPtr>();
             IntPtr main = N.FindWindow("Shell_TrayWnd", null);
             if (main != IntPtr.Zero) list.Add(main);
             N.EnumWindows((h, l) => { if (N.ClassOf(h) == "Shell_SecondaryTrayWnd") list.Add(h); return true; }, IntPtr.Zero);
+            traysCache = list; traysAt = DateTime.Now.AddSeconds(30);
             return list;
         }
 
