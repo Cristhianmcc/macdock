@@ -1029,6 +1029,7 @@ namespace MacDock
             if (cfg.MenuBar) SetMenuBar(true);
             InitMacFeatures();
             try { foreach (var f in Directory.GetFiles(Path.GetDirectoryName(Application.ExecutablePath), "*.viejo")) try { File.Delete(f); } catch { } } catch { }   // restos de una actualizacion
+            try { GameState.FixLeftoverPlan(); } catch { }
             try { ClockEngine.Start(); } catch (Exception ex) { Program.Log(ex); }   // alarmas y temporizador del Reloj
             if (WidgetsOn) global::MacDock.Widgets.Start(s, light);
             slow.Start();
@@ -2026,6 +2027,8 @@ namespace MacDock
                     {
                         using (var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(runKey))
                             if (auto) k.DeleteValue("MacDock", false); else k.SetValue("MacDock", "\"" + Application.ExecutablePath + "\"");
+                        string flag = Path.Combine(Program.DataDir, "no-iniciar-con-windows.txt");   // para que las actualizaciones respeten tu eleccion
+                        if (auto) { Directory.CreateDirectory(Program.DataDir); File.WriteAllText(flag, "MacDock no abre solo al iniciar Windows"); } else if (File.Exists(flag)) File.Delete(flag);
                     }
                     catch (Exception ex) { Program.Log(ex); }
                 };

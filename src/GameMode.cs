@@ -113,6 +113,20 @@ namespace MacDock
         static readonly Guid HighPerformance = new Guid("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c");
 
         static uint boostedPid; static bool raisedPriority; static Guid? prevScheme;
+        static string PlanFile { get { return Path.Combine(Program.DataDir, "plan-energia-antes-del-juego.txt"); } }
+
+        // si MacDock se cerro a media partida, al abrirse regresa tu plan de energia (si no, se quedaba en alto rendimiento gastando bateria)
+        public static void FixLeftoverPlan()
+        {
+            try
+            {
+                if (!File.Exists(PlanFile)) return;
+                var g = new Guid(File.ReadAllText(PlanFile).Trim());
+                PowerSetActiveScheme(IntPtr.Zero, ref g);
+                File.Delete(PlanFile);
+            }
+            catch { }
+        }
 
         public static void Boost(uint gamePid, AppNap nap, ICollection<string> backgroundApps, string gameExe)
         {
@@ -137,7 +151,11 @@ namespace MacDock
                     {
                         var g = (Guid)Marshal.PtrToStructure(cur, typeof(Guid)); LocalFree(cur);
                         var hp = HighPerformance;
-                        if (g != hp && PowerSetActiveScheme(IntPtr.Zero, ref hp) == 0) prevScheme = g;
+                        if (g != hp && PowerSetActiveScheme(IntPtr.Zero, ref hp) == 0)
+                        {
+                            prevScheme = g;
+                            try { Directory.CreateDirectory(Program.DataDir); File.WriteAllText(PlanFile, g.ToString()); } catch { }
+                        }
                     }
                 }
             }
@@ -162,6 +180,7 @@ namespace MacDock
             raisedPriority = false;
             try { if (prevScheme.HasValue) { var g = prevScheme.Value; PowerSetActiveScheme(IntPtr.Zero, ref g); } } catch { }
             prevScheme = null;
+            try { File.Delete(PlanFile); } catch { }
             try { if (nap != null) nap.WakeAll(); } catch { }
         }
     }

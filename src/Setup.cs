@@ -217,7 +217,9 @@ namespace MacDock
                 SetDword(cdm, "SystemPaneSuggestionsEnabled", 0);
 
                 // 3) inicio automatico + entrada en "Aplicaciones instaladas"
-                using (var k = Registry.CurrentUser.CreateSubKey(RunKey)) k.SetValue("MacDock", "\"" + Exe + "\"");
+                // si apagaste "Abrir MacDock al iniciar Windows", una actualizacion no lo vuelve a prender
+                bool noAuto = File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MacDock", "no-iniciar-con-windows.txt"));
+                using (var k = Registry.CurrentUser.CreateSubKey(RunKey)) { if (noAuto) k.DeleteValue("MacDock", false); else k.SetValue("MacDock", "\"" + Exe + "\""); }
                 using (var k = Registry.CurrentUser.CreateSubKey(UninstKey))
                 {
                     k.SetValue("DisplayName", "MacDock (dock estilo Mac)");

@@ -25,6 +25,20 @@ namespace MacDock
         static DateTime endsAt; static TimeSpan left = TimeSpan.FromMinutes(25);
         static Timer timer;
         static bool silencedByUs;
+        static string SilenceFlag { get { return Path.Combine(Program.DataDir, "no-molestar-por-concentracion.txt"); } }
+
+        // si MacDock se cerro de golpe a media concentracion, el sonido de las notificaciones se quedaba apagado para siempre
+        static void FixLeftoverSilence()
+        {
+            try
+            {
+                if (!File.Exists(SilenceFlag)) return;
+                using (var k = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings"))
+                    if (k != null) k.SetValue("NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND", 1, RegistryValueKind.DWord);
+                File.Delete(SilenceFlag);
+            }
+            catch { }
+        }
 
         static string SettingsPath { get { return Path.Combine(Program.DataDir, "concentracion.txt"); } }
 
@@ -41,7 +55,7 @@ namespace MacDock
             }
             catch { }
             left = TimeSpan.FromMinutes(FocusMin);
-            LoadTasks(); LoadToday();
+            LoadTasks(); LoadToday(); FixLeftoverSilence();
         }
 
         static void SaveSettings()
@@ -216,8 +230,8 @@ namespace MacDock
                 {
                     if (k == null) return;
                     if (on && SilenceWhileFocus && Convert.ToInt32(k.GetValue("NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND", 1)) != 0)
-                    { k.SetValue("NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND", 0, RegistryValueKind.DWord); silencedByUs = true; }
-                    else if (!on && silencedByUs) { k.SetValue("NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND", 1, RegistryValueKind.DWord); silencedByUs = false; }
+                    { k.SetValue("NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND", 0, RegistryValueKind.DWord); silencedByUs = true; try { File.WriteAllText(SilenceFlag, "1"); } catch { } }
+                    else if (!on && silencedByUs) { k.SetValue("NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND", 1, RegistryValueKind.DWord); silencedByUs = false; try { File.Delete(SilenceFlag); } catch { } }
                 }
             }
             catch { }
