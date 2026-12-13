@@ -223,6 +223,8 @@ namespace MacDock
                         g.DrawLines(pen, new[] { new PointF(cx - k, cy - k * 0.4f), new PointF(cx, cy - k * 1.4f), new PointF(cx + k, cy - k * 0.4f) });
                         g.DrawLines(pen, new[] { new PointF(cx - k, cy + k * 0.4f), new PointF(cx, cy + k * 1.4f), new PointF(cx + k, cy + k * 0.4f) });
                         break;
+                    case "!": g.DrawLine(pen, cx, cy - h * 1.1f, cx, cy + h * 0.35f); g.FillEllipse(b, cx - pen.Width * 0.6f, cy + h * 0.85f, pen.Width * 1.2f, pen.Width * 1.2f); break;
+                    case "i": g.DrawLine(pen, cx, cy - h * 0.35f, cx, cy + h * 1.1f); g.FillEllipse(b, cx - pen.Width * 0.6f, cy - h * 1.05f, pen.Width * 1.2f, pen.Width * 1.2f); break;
                     case "check": g.DrawLines(pen, new[] { new PointF(cx - h, cy), new PointF(cx - h * 0.25f, cy + h * 0.75f), new PointF(cx + h, cy - h * 0.7f) }); break;
                     case "play":
                         { float a = z * 0.2f; var pts = new[] { new PointF(cx - a * 0.75f, cy - a), new PointF(cx + a, cy), new PointF(cx - a * 0.75f, cy + a) };

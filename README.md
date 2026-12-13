@@ -86,6 +86,9 @@ Incluye además un **menú de ajustes** (un script de PowerShell) que cambia la 
 - **Música**: qué está sonando (Spotify, YouTube Music en el navegador, Apple Music, VLC…) con portada y controles, usando la API oficial de Windows. El Centro de Control usa lo mismo.
 - **Concentración (Pomodoro)**: concentración, descanso y descanso largo, aviso al terminar cada fase y, si quieres, "No molestar" mientras te concentras. Clic en el widget para abrir su ventana: tiempos y rondas a tu gusto, **lista de tareas** (cada concentración terminada le suma un pomodoro a la tarea elegida) y cuántos llevas hoy.
 
+### 🩺 Optimizar la compu
+- Menú del dock → **Optimizar la compu…**: revisa de un vistazo el modo de energía, las apps que arrancan solas (las apagas con un interruptor), el espacio en disco, apps que se quedan gastando procesador, la memoria, los archivos temporales (se limpian con un clic) y cuánto tiempo lleva prendida la compu. Nada se borra ni se cambia sin preguntarte.
+
 ### 🎮 Modo juego (como el de macOS)
 - MacDock reconoce los juegos (Steam, Epic, Riot, Xbox, GOG, EA, Ubisoft, Roblox, Minecraft…) aunque no estén en pantalla completa, y nunca les pone nada encima ni los mueve: ya no te sacan del juego.
 - Mientras juegas o ves algo a pantalla completa: el dock, la barra y los widgets se detienen, los atajos de MacDock se apagan (el juego recibe sus teclas) y los avisos (concentración, alarmas) esperan a que termines.

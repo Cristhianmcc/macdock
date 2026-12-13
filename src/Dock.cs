@@ -2011,6 +2011,7 @@ namespace MacDock
             Add(m, "Buscar con Spotlight (Alt + Espacio)", () => Spotlight.Toggle(light, s));
             Add(m, "Abrir Launchpad", () => Launchpad.Toggle(s));
             Add(m, "Monitor de Actividad (memoria por app)", () => ActivityMonitor.Open(light, s));
+            Add(m, "Optimizar la compu…", () => OptimizeWindow.Open(() => cfg.LightMode, on => SetLightMode(on)));
             m.Items.Add(WallpaperMenu());
             if (DockerRunning()) Add(m, "Apagar Docker y WSL (libera RAM y bateria)", () => StopDocker());
             {
