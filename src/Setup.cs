@@ -144,8 +144,20 @@ namespace MacDock
                 try { File.Copy(from, to, true); return; }
                 catch (Exception ex)
                 {
-                    if (!(ex is UnauthorizedAccessException || ex is IOException) || i >= 20) throw;
+                    if (!(ex is UnauthorizedAccessException || ex is IOException) || i >= 40) throw;
                     if (i == 5) StopRunningDock();
+                    // Plan B: Windows deja renombrar un .exe aunque siga abierto (o el antivirus lo este revisando).
+                    // Se mueve el viejo a un lado y se copia el nuevo; el viejo se borra la proxima vez que abra MacDock.
+                    if (i == 12 || i == 30)
+                    {
+                        try
+                        {
+                            string old = to + ".viejo";
+                            try { if (File.Exists(old)) File.Delete(old); } catch { old = to + "." + DateTime.Now.Ticks + ".viejo"; }
+                            if (File.Exists(to)) File.Move(to, old);
+                        }
+                        catch { }
+                    }
                     Thread.Sleep(250);
                 }
             }
@@ -205,7 +217,9 @@ namespace MacDock
                 SetDword(cdm, "SystemPaneSuggestionsEnabled", 0);
 
                 // 3) inicio automatico + entrada en "Aplicaciones instaladas"
-                using (var k = Registry.CurrentUser.CreateSubKey(RunKey)) k.SetValue("MacDock", "\"" + Exe + "\"");
+                // si apagaste "Abrir MacDock al iniciar Windows", una actualizacion no lo vuelve a prender
+                bool noAuto = File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "MacDock", "no-iniciar-con-windows.txt"));
+                using (var k = Registry.CurrentUser.CreateSubKey(RunKey)) { if (noAuto) k.DeleteValue("MacDock", false); else k.SetValue("MacDock", "\"" + Exe + "\""); }
                 using (var k = Registry.CurrentUser.CreateSubKey(UninstKey))
                 {
                     k.SetValue("DisplayName", "MacDock (dock estilo Mac)");
@@ -233,6 +247,8 @@ namespace MacDock
                     Shell.CreateLnkArgs(Path.Combine(startMenu, "Desinstalar MacDock.lnk"), Exe, "--uninstall");
                     Shell.CreateLnkArgs(Path.Combine(startMenu, "MacDock.lnk"), Exe, "");
                     Shell.CreateLnkArgs(Path.Combine(startMenu, "Finder.lnk"), Exe, "--finder");
+                    Shell.CreateLnkArgs(Path.Combine(startMenu, "Launchpad.lnk"), Exe, "--launchpad");
+                    Shell.CreateLnkArgs(Path.Combine(startMenu, "Monitor de Actividad.lnk"), Exe, "--monitor");
                     Shell.CreateLnkArgs(Path.Combine(startMenu, "Ajustes de Windows (bateria y mas).lnk"), PowerShellExe, AjustesArgs(""));
                 }
                 catch { }
@@ -261,6 +277,8 @@ namespace MacDock
             try
             {
                 StopRunningDock();
+                // el fondo que tenias antes de elegir uno de MacDock en el dock (los Ajustes, abajo, restauran lo suyo despues)
+                try { Wallpapers.RestorePrevious(); } catch { }
                 // deshacer tambien lo aplicado desde "Ajustes de Windows"
                 if (File.Exists(Path.Combine(Dir, "ajustes-respaldo.json")) && File.Exists(AjustesPs1))
                 {
@@ -280,6 +298,8 @@ namespace MacDock
                     File.Delete(Path.Combine(startMenu, "Desinstalar MacDock.lnk"));
                     File.Delete(Path.Combine(startMenu, "MacDock.lnk"));
                     File.Delete(Path.Combine(startMenu, "Finder.lnk"));
+                    File.Delete(Path.Combine(startMenu, "Launchpad.lnk"));
+                    File.Delete(Path.Combine(startMenu, "Monitor de Actividad.lnk"));
                     File.Delete(Path.Combine(startMenu, "Ajustes de Windows (bateria y mas).lnk"));
                 }
                 catch { }

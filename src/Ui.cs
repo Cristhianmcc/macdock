@@ -88,7 +88,7 @@ namespace MacDock
             var old = g.SmoothingMode; g.SmoothingMode = SmoothingMode.AntiAlias;
             Color[] fill = { Color.FromArgb(255, 95, 87), Color.FromArgb(254, 188, 46), Color.FromArgb(40, 200, 64) };
             Color[] edge = { Color.FromArgb(224, 68, 62), Color.FromArgb(222, 161, 35), Color.FromArgb(26, 171, 41) };
-            Color[] sym = { Color.FromArgb(120, 10, 6), Color.FromArgb(150, 87, 0), Color.FromArgb(0, 100, 0) };
+            Color[] sym = { Color.FromArgb(215, 90, 0, 0), Color.FromArgb(215, 140, 70, 0), Color.FromArgb(215, 0, 92, 0) };   // como los simbolos de Mac: oscuros y un poco transparentes
             Color off = light ? Color.FromArgb(206, 206, 210) : Color.FromArgb(78, 78, 84);
             float d = D(s);
             for (int i = 0; i < 3; i++)
@@ -98,19 +98,21 @@ namespace MacDock
                 using (var b = new SolidBrush(on ? fill[i] : off)) g.FillEllipse(b, r);
                 using (var p = new Pen(on ? edge[i] : Color.FromArgb(40, 0, 0, 0), Math.Max(0.8f, 0.6f * s))) g.DrawEllipse(p, r);
                 if (!glyphs) continue;
-                float cx = r.X + d / 2, cy = r.Y + d / 2, k = d * 0.24f;
-                using (var p = new Pen(sym[i], Math.Max(1.1f, 1.25f * s)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                float cx = r.X + d / 2, cy = r.Y + d / 2, k = d * 0.21f;
+                var pom = g.PixelOffsetMode; g.PixelOffsetMode = PixelOffsetMode.HighQuality;   // trazos finos y nitidos
+                using (var p = new Pen(sym[i], Math.Max(1f, 1.05f * s)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                 using (var b = new SolidBrush(sym[i]))
                 {
                     if (i == 0) { g.DrawLine(p, cx - k, cy - k, cx + k, cy + k); g.DrawLine(p, cx - k, cy + k, cx + k, cy - k); }
                     else if (i == 1) g.DrawLine(p, cx - k * 1.25f, cy, cx + k * 1.25f, cy);
                     else
                     {   // dos triangulos en diagonal (pantalla completa de Mac)
-                        float q = k * 1.15f;
+                        float q = k * 1.12f;
                         g.FillPolygon(b, new[] { new PointF(cx - q, cy - q), new PointF(cx + q * 0.35f, cy - q), new PointF(cx - q, cy + q * 0.35f) });
                         g.FillPolygon(b, new[] { new PointF(cx + q, cy + q), new PointF(cx - q * 0.35f, cy + q), new PointF(cx + q, cy - q * 0.35f) });
                     }
                 }
+                g.PixelOffsetMode = pom;
             }
             g.SmoothingMode = old;
         }
@@ -223,6 +225,59 @@ namespace MacDock
         static GraphicsPath Round(RectangleF r, float rad)
         {
             var p = new GraphicsPath(); float d = rad * 2;
+            p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure(); return p;
+        }
+    }
+
+    // Icono de bateria estilo Mac. Con el cargador conectado muestra un rayo (se usa en la barra superior, el dock y el widget).
+    static class BatteryGlyph
+    {
+        public struct State { public float Pct; public bool Plugged, Charging, HasBattery; }
+
+        public static State Read()
+        {
+            var ps = SystemInformation.PowerStatus;
+            var st = new State();
+            st.HasBattery = ps.BatteryChargeStatus != BatteryChargeStatus.NoSystemBattery && ps.BatteryLifePercent >= 0 && ps.BatteryLifePercent <= 1;
+            st.Pct = st.HasBattery ? ps.BatteryLifePercent : 0;
+            st.Plugged = ps.PowerLineStatus == PowerLineStatus.Online;
+            st.Charging = (ps.BatteryChargeStatus & BatteryChargeStatus.Charging) != 0;
+            return st;
+        }
+
+        // body: el cuerpo de la bateria (sin el polo). fg: color del relleno; frame: contorno; cut: color para recortar el rayo (el del fondo).
+        public static void Draw(Graphics g, RectangleF body, State st, Color fg, Color frame, Color cut, float s)
+        {
+            float rad = body.Height * 0.28f;
+            using (var pen = new Pen(frame, Math.Max(1f, body.Height * 0.1f)))
+            using (var path = Round(body, rad)) g.DrawPath(pen, path);
+            using (var b = new SolidBrush(frame))
+                g.FillRectangle(b, body.Right + body.Height * 0.08f, body.Y + body.Height * 0.3f, body.Height * 0.15f, body.Height * 0.4f);
+
+            Color fill = st.Pct <= 0.2f && !st.Plugged ? Color.FromArgb(255, 69, 58) : (st.Plugged ? Color.FromArgb(52, 199, 89) : fg);
+            float inset = body.Height * 0.18f;
+            var inner = new RectangleF(body.X + inset, body.Y + inset, Math.Max(inset, (body.Width - inset * 2) * st.Pct), body.Height - inset * 2);
+            using (var b = new SolidBrush(fill)) using (var path = Round(inner, rad * 0.5f)) g.FillPath(b, path);
+
+            if (st.Plugged)
+            {
+                // rayo centrado, un poco mas alto que la bateria, con borde del color del fondo para que se lea encima del relleno
+                float h = body.Height * 1.25f, w = h * 0.62f;
+                float cx = body.X + body.Width / 2f, top = body.Y + (body.Height - h) / 2f;
+                var pts = new[] {
+                    new PointF(cx + w * 0.12f, top), new PointF(cx - w * 0.5f, top + h * 0.56f), new PointF(cx - w * 0.02f, top + h * 0.56f),
+                    new PointF(cx - w * 0.14f, top + h), new PointF(cx + w * 0.5f, top + h * 0.42f), new PointF(cx + w * 0.02f, top + h * 0.42f) };
+                using (var path = new GraphicsPath()) { path.AddPolygon(pts);
+                    using (var pen = new Pen(cut, Math.Max(1.2f, body.Height * 0.2f)) { LineJoin = LineJoin.Round }) g.DrawPath(pen, path);
+                    using (var b = new SolidBrush(fg)) g.FillPath(b, path); }
+            }
+        }
+
+        static GraphicsPath Round(RectangleF r, float rad)
+        {
+            var p = new GraphicsPath(); float d = Math.Max(0.1f, rad * 2);
             p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
             p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
             p.CloseFigure(); return p;
